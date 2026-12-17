@@ -1,0 +1,71 @@
+diff -ruN a/lib/gfx/recording.cpp b/lib/gfx/recording.cpp
+--- a/lib/gfx/recording.cpp
++++ b/lib/gfx/recording.cpp
+@@ -21,6 +21,8 @@
+ #include "../window.hpp"
+ 
+ #include <array>
++#include <cmath>
++#include <cstdlib>
+ #include <cstring>
+ #include <new>
+ #include <optional>
+@@ -699,8 +701,28 @@
+     return;
+   }
+ 
+-  const bool resample = !rmlBindGroup || rmlOverlay;
+-  auto request = record_present(efb.xfb, xfb_present_source(), resample);
++  bool resample = !rmlBindGroup || rmlOverlay;
++  auto source = xfb_present_source();
++  // [Nookery-Pi4] At 1:1 the resample pass is an exact copy (bilinear and area both land on pixel
++  // centres), so the present blit can sample the source directly: one full-screen pass less.
++  // Opt-out: ACNATIVE_NO_RESAMPLE_SKIP=1.
++  static const bool skipIdentityResample = [] {
++    const char* v = std::getenv("ACNATIVE_NO_RESAMPLE_SKIP");
++    return !(v && v[0] == '1');
++  }();
++  if (resample && skipIdentityResample) {
++    const auto viewport = webgpu::calculate_present_viewport(
++        efb.xfb.size.native_fb_width, efb.xfb.size.native_fb_height, source.size.width, source.size.height);
++    if (std::lround(viewport.width) == static_cast<long>(source.size.width) &&
++        std::lround(viewport.height) == static_cast<long>(source.size.height)) {
++      if (!source.sampler) {
++        // Same descriptor as the pool texture sampler the resample path would have borrowed.
++        source.sampler = efb.present_source().sampler;
++      }
++      resample = !source.sampler;
++    }
++  }
++  auto request = record_present(efb.xfb, std::move(source), resample);
+   request.primary = true;
+   request.imguiDrawData = std::move(drawData);
+   request.rmlBindGroup = std::move(rmlBindGroup);
+diff -ruN a/lib/imgui.cpp b/lib/imgui.cpp
+--- a/lib/imgui.cpp
++++ b/lib/imgui.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include <cstddef>
+ #include <cmath>
++#include <cstdlib>
+ #include <cstring>
+ #include <memory>
+ #include <mutex>
+@@ -226,6 +227,16 @@
+ 
+   auto* data = ImGui::GetDrawData();
+   data->FramebufferScale = ImGui::GetIO().DisplayFramebufferScale;
++  // [Nookery-Pi4] render() draws nothing for an empty list, but the present still opened a
++  // full-screen Load/Store pass for it. An empty DrawData skips that pass.
++  // Opt-out: ACNATIVE_NO_IMGUI_SKIP=1.
++  static const bool skipEmpty = [] {
++    const char* v = std::getenv("ACNATIVE_NO_IMGUI_SKIP");
++    return !(v && v[0] == '1');
++  }();
++  if (skipEmpty && data->CmdListsCount == 0) {
++    return {};
++  }
+   auto frozen = std::make_shared<DrawData::Impl>();
+   frozen->drawData = *data;
+   frozen->drawLists.reserve(data->CmdListsCount);
