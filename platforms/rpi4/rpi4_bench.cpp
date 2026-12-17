@@ -109,6 +109,7 @@ struct Bench {
     FILE* sec = nullptr;
     std::mutex sum_mu;
     double gpu_render_s = 0, gpu_bin_s = 0, win_wall_s = 0;
+    u64 win_jobs_render = 0, win_jobs_bin = 0, win_jobs_tfu = 0, win_jobs_clean = 0;
     double temp_max = 0, temp_start = -1, temp_end = 0;
     u64 au_win_calls = 0, au_win_under = 0, au_win_under_bytes = 0, au_win_mix_max = 0, au_win_gap_max = 0;
     struct ThreadCpu { std::string name; double sec; };
@@ -126,7 +127,10 @@ void atomic_max(std::atomic<u64>& a, u64 v) {
 }
 
 // ---------- system readers ----------
-bool read_gpu_stats(u64* bin, u64* render) {
+// Job counters per v3d queue (render job ~ one tile pass of a Vulkan render pass / tile copy).
+struct GpuJobs { u64 render = 0, bin = 0, tfu = 0, clean = 0; };
+
+bool read_gpu_stats(u64* bin, u64* render, GpuJobs* jobs_out = nullptr) {
     static std::string path;
     if (path.empty()) {
         const char* cands[] = {"/sys/devices/platform/v3dbus/fec00000.v3d/gpu_stats",
@@ -142,8 +146,10 @@ bool read_gpu_stats(u64* bin, u64* render) {
     *bin = *render = 0;
     while (fgets(line, sizeof line, f)) {
         if (sscanf(line, "%31s %llu %llu %llu", q, &ts, &jobs, &rt) == 4) {
-            if (!strcmp(q, "bin")) *bin = rt;
-            else if (!strcmp(q, "render")) *render = rt;
+            if (!strcmp(q, "bin")) { *bin = rt; if (jobs_out) jobs_out->bin = jobs; }
+            else if (!strcmp(q, "render")) { *render = rt; if (jobs_out) jobs_out->render = jobs; }
+            else if (!strcmp(q, "tfu")) { if (jobs_out) jobs_out->tfu = jobs; }
+            else if (!strcmp(q, "cache_clean")) { if (jobs_out) jobs_out->clean = jobs; }
         }
     }
     fclose(f);
@@ -287,6 +293,8 @@ void write_results() {
     fprintf(f, "gpu: render_busy=%.1f%% bin_busy=%.1f%% render_ms_per_frame=%.2f bin_ms_per_frame=%.2f\n",
             100.0 * B.gpu_render_s / wall, 100.0 * B.gpu_bin_s / wall, 1000.0 * B.gpu_render_s / nf,
             1000.0 * B.gpu_bin_s / nf);
+    fprintf(f, "gpu_jobs_per_frame: render=%.2f bin=%.2f tfu=%.2f cache_clean=%.2f\n", B.win_jobs_render / nf,
+            B.win_jobs_bin / nf, B.win_jobs_tfu / nf, B.win_jobs_clean / nf);
     fprintf(f, "audio: callbacks=%" PRIu64 " underruns=%" PRIu64 " underrun_bytes=%" PRIu64
                " mix_max_ms=%.2f callback_gap_max_ms=%.2f\n",
             B.au_win_calls, B.au_win_under, B.au_win_under_bytes, B.au_win_mix_max * ms, B.au_win_gap_max * ms);
@@ -309,21 +317,26 @@ void write_results() {
 
 void sampler_main() {
     u64 pb = 0, pr = 0;
-    read_gpu_stats(&pb, &pr);
+    GpuJobs pj;
+    read_gpu_stats(&pb, &pr, &pj);
     auto ptasks = read_tasks();
     const long hz = sysconf(_SC_CLK_TCK);
     uint32_t pframes = B.frames_done.load();
     u64 pcalls = 0, punder = 0, punderb = 0;
     u64 last = now_ns();
     fprintf(B.sec, "t_s,in_window,fps,gpu_render_pct,gpu_bin_pct,gpu_render_ms_per_frame,cpu_total_pct,"
-                   "main_thread_pct,top_thread,top_thread_pct,soc_temp_c,arm_mhz,audio_underruns,audio_mix_max_ms\n");
+                   "main_thread_pct,top_thread,top_thread_pct,soc_temp_c,arm_mhz,audio_underruns,audio_mix_max_ms,"
+                   "render_jobs,tfu_jobs\n");
     while (!B.stop.load()) {
         std::this_thread::sleep_for(std::chrono::seconds(1));
         const u64 t = now_ns();
         const double dt = (t - last) * 1e-9;
         last = t;
         u64 b = 0, r = 0;
-        const bool gpu = read_gpu_stats(&b, &r);
+        GpuJobs j;
+        const bool gpu = read_gpu_stats(&b, &r, &j);
+        const GpuJobs dj{j.render - pj.render, j.bin - pj.bin, j.tfu - pj.tfu, j.clean - pj.clean};
+        pj = j;
         const double rb = gpu ? (r - pr) * 1e-9 : 0, bb = gpu ? (b - pb) * 1e-9 : 0;
         pb = b;
         pr = r;
@@ -354,6 +367,10 @@ void sampler_main() {
             B.win_wall_s += dt;
             B.gpu_render_s += rb;
             B.gpu_bin_s += bb;
+            B.win_jobs_render += dj.render;
+            B.win_jobs_bin += dj.bin;
+            B.win_jobs_tfu += dj.tfu;
+            B.win_jobs_clean += dj.clean;
             if (B.temp_start < 0) B.temp_start = temp;
             B.temp_end = temp;
             B.temp_max = std::max(B.temp_max, temp);
@@ -368,10 +385,10 @@ void sampler_main() {
                 if (!found) B.thread_cpu.push_back({nm, s});
             }
         }
-        fprintf(B.sec, "%.1f,%d,%.2f,%.1f,%.1f,%.2f,%.1f,%.1f,%s,%.1f,%.1f,%ld,%" PRIu64 ",%.2f\n",
+        fprintf(B.sec, "%.1f,%d,%.2f,%.1f,%.1f,%.2f,%.1f,%.1f,%s,%.1f,%.1f,%ld,%" PRIu64 ",%.2f,%" PRIu64 ",%" PRIu64 "\n",
                 B.t0 ? (t - B.t0) * 1e-9 : 0.0, inw ? 1 : 0, fps, 100 * rb / dt, 100 * bb / dt,
                 dframes ? 1000.0 * rb / dframes : 0.0, 100 * tot / dt, 100 * main_s / dt, top.c_str(),
-                100 * top_s / dt, temp, read_arm_mhz(), under - punder, mixmax * 1e-6);
+                100 * top_s / dt, temp, read_arm_mhz(), under - punder, mixmax * 1e-6, dj.render, dj.tfu);
         fflush(B.sec);
         pcalls = calls;
         punder = under;

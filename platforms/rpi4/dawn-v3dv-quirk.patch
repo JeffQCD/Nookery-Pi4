@@ -1,8 +1,7 @@
 diff --git a/src/dawn/native/vulkan/DeviceVk.cpp b/src/dawn/native/vulkan/DeviceVk.cpp
-index 85fd591..204f5cf 100644
 --- a/src/dawn/native/vulkan/DeviceVk.cpp
 +++ b/src/dawn/native/vulkan/DeviceVk.cpp
-@@ -472,12 +472,18 @@ ResultOrError<VulkanDeviceKnobs> Device::CreateDevice(VkPhysicalDevice vkPhysica
+@@ -472,12 +472,18 @@
          usedKnobs.features.sampleRateShading = VK_TRUE;
      }
      // Required for core and compat WebGPU features.
@@ -27,7 +26,6 @@ index 85fd591..204f5cf 100644
      if (IsRobustnessEnabled()) {
          usedKnobs.features.robustBufferAccess = VK_TRUE;
 diff --git a/src/dawn/native/vulkan/PhysicalDeviceVk.cpp b/src/dawn/native/vulkan/PhysicalDeviceVk.cpp
-index a91b535..b69772b 100644
 --- a/src/dawn/native/vulkan/PhysicalDeviceVk.cpp
 +++ b/src/dawn/native/vulkan/PhysicalDeviceVk.cpp
 @@ -29,6 +29,7 @@
@@ -38,7 +36,20 @@ index a91b535..b69772b 100644
  #include <string>
  #include <utility>
  #include <vector>
-@@ -244,11 +245,30 @@ MaybeError PhysicalDevice::InitializeImpl() {
+@@ -60,6 +61,12 @@
+ 
+ namespace {
+ 
++// [Nookery-Pi4] ACNATIVE_NO_V3DV_RENDERPASS=1 keeps VK_KHR_dynamic_rendering on V3DV.
++bool V3DVKeepDynamicRendering() {
++    const char* v = std::getenv("ACNATIVE_NO_V3DV_RENDERPASS");
++    return v != nullptr && v[0] != '\0' && v[0] != '0';
++}
++
+ gpu_info::DriverVersion DecodeVulkanDriverVersion(uint32_t vendorID, uint32_t versionRaw) {
+     gpu_info::DriverVersion driverVersion;
+     switch (vendorID) {
+@@ -244,11 +251,30 @@
              "textureCompressionASTC required.");
      }
  
@@ -73,7 +84,7 @@ index a91b535..b69772b 100644
          return DAWN_INTERNAL_ERROR("Vulkan shaderUniform*ArrayDynamicIndexing required.");
      }
  
-@@ -261,7 +281,9 @@ MaybeError PhysicalDevice::InitializeImpl() {
+@@ -261,7 +287,9 @@
          // always supported on Vulkan 1.1 devices so just leave it as required.
          return DAWN_INTERNAL_ERROR("Vulkan fragmentStoresAndAtomics feature required.");
      }
@@ -84,7 +95,7 @@ index a91b535..b69772b 100644
          return DAWN_INTERNAL_ERROR("Vulkan fullDrawIndexUint32 feature required.");
      }
      if (mSupportsCoreFeatureLevel && !mDeviceInfo.features.imageCubeArray) {
-@@ -876,8 +898,14 @@ MaybeError PhysicalDevice::InitializeSupportedLimitsInternal(wgpu::FeatureLevel
+@@ -876,8 +904,14 @@
      // multisampling. Vulkan does not provide a reliable way of enforcing this so must potentially
      // use another vec4f slot to emulate this behavior. So on any WebGPU Vulkan backend
      // `maxVertexOutputComponents` must be no less than 72 = (16 * 4 + 8).
@@ -101,7 +112,20 @@ index a91b535..b69772b 100644
          return DAWN_INTERNAL_ERROR("Insufficient Vulkan limits for maxInterStageShaderVariables");
      }
      // Reserve 1 for position and 1 for emulated fragment pixel center.
-@@ -1030,6 +1058,11 @@ void PhysicalDevice::SetupBackendDeviceToggles(dawn::platform::Platform* platfor
+@@ -1012,6 +1046,12 @@
+         (gpu_info::IsARM(GetVendorId()) && gpu_info::IsMaliG68(GetDeviceId())) ||
+         gpu_info::IsImgTec(GetVendorId())) {
+         adapterToggles->ForceSet(Toggle::VulkanUseDynamicRendering, false);
++    } else if (mV3DVQuirk && !V3DVKeepDynamicRendering()) {
++        // [Nookery-Pi4] V3DV flags dynamic-rendering framebuffers as having no edge padding, so
++        // any size that is not a multiple of the tile (1080 % 64 != 0) turns every LOAD_OP_CLEAR
++        // into a full tile load + clear quad. VkFramebuffer keeps the padded fast path.
++        // Opt-out: ACNATIVE_NO_V3DV_RENDERPASS=1 (back to dynamic rendering).
++        adapterToggles->Default(Toggle::VulkanUseDynamicRendering, false);
+     } else {
+         adapterToggles->Default(Toggle::VulkanUseDynamicRendering, true);
+     }
+@@ -1030,6 +1070,11 @@
      // Vulkan SPEC and drivers.
      deviceToggles->Default(Toggle::UseTemporaryBufferInCompressedTextureToTextureCopy, true);
  
@@ -114,10 +138,9 @@ index a91b535..b69772b 100644
          // dawn:1564, dawn:1897: Recording a compute pass after a render pass in the same command
          // buffer frequently causes a crash on Qualcomm GPUs. To work around that bug, split the
 diff --git a/src/dawn/native/vulkan/PhysicalDeviceVk.h b/src/dawn/native/vulkan/PhysicalDeviceVk.h
-index 56b3332..87a15bb 100644
 --- a/src/dawn/native/vulkan/PhysicalDeviceVk.h
 +++ b/src/dawn/native/vulkan/PhysicalDeviceVk.h
-@@ -134,6 +134,11 @@ class PhysicalDevice : public PhysicalDeviceBase {
+@@ -134,6 +134,11 @@
      bool mSupportsCoreFeatureLevel = true;
      mutable std::unique_ptr<ErrorData> mCoreError;
  
