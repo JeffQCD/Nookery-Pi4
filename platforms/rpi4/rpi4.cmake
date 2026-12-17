@@ -76,10 +76,13 @@ cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL _rpi4_attach_bench)
 # straight to the display (VK_KHR_display) instead of through Xorg.
 # aurora-depth-discard.patch: the EFB depth store is dropped when nothing reads it after the pass
 # (end of frame, or a copy that clears the whole depth). Opt-out: ACNATIVE_NO_DEPTH_DISCARD=1.
+# aurora-direct-present.patch: on KMS, with a 1:1 present, the frame's last EFB pass renders into the
+# swapchain image and the present blit is skipped. Opt-out: ACNATIVE_NO_DIRECT_PRESENT=1.
 set(_rpi4_aurora_patches "${_rpi4_dir}/aurora-present.patch" "${_rpi4_dir}/aurora-kms.patch"
-    "${_rpi4_dir}/aurora-depth-discard.patch")
+    "${_rpi4_dir}/aurora-depth-discard.patch" "${_rpi4_dir}/aurora-direct-present.patch")
 set(_rpi4_aurora_files "aurora_core:lib/imgui.cpp" "aurora_gx:lib/gfx/recording.cpp"
-    "aurora_core:lib/window.cpp" "aurora_core:lib/dawn/BackendBinding.cpp")
+    "aurora_core:lib/window.cpp" "aurora_core:lib/dawn/BackendBinding.cpp"
+    "aurora_gx:lib/gfx/encoding.cpp" "aurora_gx:lib/gfx/present_target.cpp" "aurora_core:lib/rmlui.cpp")
 function(_rpi4_patch_aurora)
   set(_aurora "${CMAKE_SOURCE_DIR}/extern/aurora")
   set(_out "${CMAKE_BINARY_DIR}/rpi4_aurora")
@@ -120,5 +123,6 @@ function(_rpi4_patch_aurora)
   endforeach ()
   message(STATUS "rpi4: Aurora present patch (opt-out: ACNATIVE_NO_IMGUI_SKIP=1, ACNATIVE_NO_RESAMPLE_SKIP=1)")
   message(STATUS "rpi4: EFB depth store discard (opt-out: ACNATIVE_NO_DEPTH_DISCARD=1)")
+  message(STATUS "rpi4: direct present on KMS (opt-out: ACNATIVE_NO_DIRECT_PRESENT=1)")
 endfunction()
 cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL _rpi4_patch_aurora)

@@ -1,0 +1,444 @@
+diff -ruN a/lib/gfx/encoding.cpp b/lib/gfx/encoding.cpp
+--- a/lib/gfx/encoding.cpp	2026-12-17 12:24:13.595860795 -0300
++++ b/lib/gfx/encoding.cpp	2026-12-17 12:26:22.157568021 -0300
+@@ -26,6 +26,12 @@
+ #include <tracy/Tracy.hpp>
+ 
+ namespace aurora::gfx {
++namespace present {
++wgpu::TextureView rpi4_acquire_direct(const TargetSnapshot& snapshot);
++} // namespace present
++namespace detail {
++bool rpi4_take_direct_pass(const FramePacket& frame, const RenderPass& pass);
++} // namespace detail
+ using namespace detail;
+ using webgpu::g_device;
+ using webgpu::g_queue;
+@@ -235,6 +241,13 @@
+     };
+     depthStencilAttachmentPtr = &depthStencilAttachment;
+   }
++  // [Nookery-Pi4] Direct present (recording.cpp): this last EFB pass draws into the swapchain image.
++  // If the image can't be acquired now, the pass keeps the EFB and the present blit runs as usual.
++  if (rpi4_take_direct_pass(frame, passInfo)) {
++    if (auto view = present::rpi4_acquire_direct(frame.efb.xfb)) {
++      attachments[SceneColorAttachmentIndex].view = std::move(view);
++    }
++  }
+   const auto label = passInfo.label.empty() ? fmt::format("Render pass {}", passIndex)
+                                             : fmt::format("{} {}", passInfo.label, passIndex);
+   const wgpu::RenderPassDescriptor renderPassDescriptor{
+diff -ruN a/lib/gfx/present_target.cpp b/lib/gfx/present_target.cpp
+--- a/lib/gfx/present_target.cpp	2026-12-17 12:24:13.595923072 -0300
++++ b/lib/gfx/present_target.cpp	2026-12-17 12:27:08.897569798 -0300
+@@ -16,6 +16,7 @@
+ #include <mutex>
+ #include <string>
+ #include <unordered_map>
++#include <utility>
+ #include <vector>
+ 
+ namespace aurora::gfx {
+@@ -43,6 +44,9 @@
+   bool vsync = true;
+   std::atomic_bool sdlManaged = false;
+   std::atomic<PresentTargetStatus> status = PresentTargetStatus::Pending;
++  // [Nookery-Pi4] Direct present: image acquired early for the frame's last EFB pass (render worker only).
++  wgpu::Texture rpi4DirectTexture;
++  bool rpi4DirectRendered = false;
+ };
+ 
+ } // namespace present
+@@ -272,27 +276,9 @@
+   };
+ }
+ 
+-void submit(const Request& request) {
+-  const auto& snapshot = request.target;
+-  if (!snapshot.state || !request.source.view) {
+-    return;
+-  }
+-
+-  window::SurfaceLock activityLock{snapshot.sdlManaged};
+-  auto& target = *snapshot.state;
+-  std::lock_guard lock{target.mutex};
+-  if (target.retired.load(std::memory_order_acquire) ||
+-      snapshot.generation != target.generation.load(std::memory_order_acquire) || !target.surface) {
+-    return;
+-  }
+-
+-  const auto width = snapshot.size.native_fb_width;
+-  const auto height = snapshot.size.native_fb_height;
+-  if (!width || !height || (snapshot.sdlManaged && !window::is_presentable())) {
+-    target.status = PresentTargetStatus::TransientUnavailable;
+-    return;
+-  }
+-
++// Configures the surface when needed and acquires its next image; on failure sets the status.
++static bool acquire_texture(TargetState& target, const TargetSnapshot& snapshot, uint32_t width, uint32_t height,
++                            wgpu::Texture& texture) {
+   AURORA_ASSERT(render_worker::is_worker_thread(), "Surface configuration must run on the render worker");
+   if (target.dirty || target.appliedRevision != snapshot.revision || target.applied.format != snapshot.format ||
+       target.applied.presentMode != snapshot.presentMode) {
+@@ -326,55 +312,137 @@
+   case wgpu::SurfaceGetCurrentTextureStatus::Outdated:
+     target.status = PresentTargetStatus::TransientUnavailable;
+     target.dirty = true;
+-    return;
++    return false;
+   case wgpu::SurfaceGetCurrentTextureStatus::Lost:
+     target.status = PresentTargetStatus::Lost;
+     target.dirty = true;
+-    return;
++    return false;
+   default:
+     target.status = PresentTargetStatus::Error;
+-    return;
++    return false;
+   }
+   if (!surfaceTexture.texture) {
+     target.status = PresentTargetStatus::TransientUnavailable;
++    return false;
++  }
++  texture = std::move(surfaceTexture.texture);
++  return true;
++}
++
++// [Nookery-Pi4] Direct present (recording.cpp): acquires the primary image while the render worker encodes
++// the frame's last EFB pass, so that pass can draw into it. submit() presents it without the blit.
++wgpu::TextureView rpi4_acquire_direct(const TargetSnapshot& snapshot) {
++  if (!snapshot.state) {
++    return {};
++  }
++  window::SurfaceLock activityLock{snapshot.sdlManaged};
++  auto& target = *snapshot.state;
++  std::lock_guard lock{target.mutex};
++  const auto width = snapshot.size.native_fb_width;
++  const auto height = snapshot.size.native_fb_height;
++  if (target.retired.load(std::memory_order_acquire) ||
++      snapshot.generation != target.generation.load(std::memory_order_acquire) || !target.surface || !width ||
++      !height || (snapshot.sdlManaged && !window::is_presentable())) {
++    return {};
++  }
++  if (!target.rpi4DirectTexture && !acquire_texture(target, snapshot, width, height, target.rpi4DirectTexture)) {
++    return {};
++  }
++  if (target.rpi4DirectTexture.GetWidth() != width || target.rpi4DirectTexture.GetHeight() != height ||
++      target.rpi4DirectTexture.GetFormat() != snapshot.format) {
++    return {};
++  }
++  target.rpi4DirectRendered = true;
++  return target.rpi4DirectTexture.CreateView();
++}
++
++void submit(const Request& request) {
++  const auto& snapshot = request.target;
++  if (!snapshot.state || !request.source.view) {
+     return;
+   }
+ 
+-  auto view = surfaceTexture.texture.CreateView();
++  window::SurfaceLock activityLock{snapshot.sdlManaged};
++  auto& target = *snapshot.state;
++  std::lock_guard lock{target.mutex};
++  // An image acquired early is always consumed here: presented, or dropped if the target went away.
++  auto texture = std::exchange(target.rpi4DirectTexture, {});
++  const bool direct = std::exchange(target.rpi4DirectRendered, false) && texture && request.primary;
++  if (target.retired.load(std::memory_order_acquire) ||
++      snapshot.generation != target.generation.load(std::memory_order_acquire) || !target.surface) {
++    return;
++  }
++
++  const auto width = snapshot.size.native_fb_width;
++  const auto height = snapshot.size.native_fb_height;
++  if (!width || !height || (snapshot.sdlManaged && !window::is_presentable())) {
++    target.status = PresentTargetStatus::TransientUnavailable;
++    return;
++  }
++
++  if (!texture && !acquire_texture(target, snapshot, width, height, texture)) {
++    return;
++  }
++
++  auto view = texture.CreateView();
+   const auto encoderLabel = target.label + " encoder";
+   const wgpu::CommandEncoderDescriptor encoderDesc{
+       .label = encoderLabel.c_str(),
+   };
+   auto encoder = webgpu::g_device.CreateCommandEncoder(&encoderDesc);
+-  const wgpu::RenderPassColorAttachment attachment{
+-      .view = view,
+-      .loadOp = wgpu::LoadOp::Clear,
+-      .storeOp = wgpu::StoreOp::Store,
+-  };
+-  const wgpu::RenderPassDescriptor passDesc{
+-      .label = "EFB copy render pass",
+-      .colorAttachmentCount = 1,
+-      .colorAttachments = &attachment,
+-      .timestampWrites = webgpu::gpu_prof::pass_writes("Present blit"),
+-  };
+-  auto pass = encoder.BeginRenderPass(&passDesc);
+-  const auto& viewport = request.viewport;
+-  pass.SetViewport(viewport.left, viewport.top, viewport.width, viewport.height, 0.f, 1.f);
+-  const auto x = scissor_coord(std::floor(viewport.left), width);
+-  const auto y = scissor_coord(std::floor(viewport.top), height);
+-  pass.SetScissorRect(x, y, scissor_coord(std::ceil(viewport.left + viewport.width), width) - x,
+-                      scissor_coord(std::ceil(viewport.top + viewport.height), height) - y);
+-
+-  pass.SetPipeline(webgpu::copy_pipeline(snapshot.format));
+-  pass.SetBindGroup(0, request.rmlBindGroup && !request.rmlOverlay ? request.rmlBindGroup
+-                                                                   : webgpu::create_copy_bind_group(request.source));
+-  pass.Draw(3);
+-  if (request.rmlBindGroup && request.rmlOverlay) {
+-    pass.SetPipeline(webgpu::copy_pipeline(snapshot.format, true));
+-    pass.SetBindGroup(0, request.rmlBindGroup);
++  if (direct) {
++    // The scene is already in the image; only a UI overlay still blends on top of it.
++    if (request.rmlBindGroup && request.rmlOverlay) {
++      const wgpu::RenderPassColorAttachment overlayAttachment{
++          .view = view,
++          .loadOp = wgpu::LoadOp::Load,
++          .storeOp = wgpu::StoreOp::Store,
++      };
++      const wgpu::RenderPassDescriptor overlayPassDesc{
++          .label = "RmlUi overlay render pass",
++          .colorAttachmentCount = 1,
++          .colorAttachments = &overlayAttachment,
++      };
++      auto pass = encoder.BeginRenderPass(&overlayPassDesc);
++      const auto& viewport = request.viewport;
++      pass.SetViewport(viewport.left, viewport.top, viewport.width, viewport.height, 0.f, 1.f);
++      pass.SetScissorRect(0, 0, width, height);
++      pass.SetPipeline(webgpu::copy_pipeline(snapshot.format, true));
++      pass.SetBindGroup(0, request.rmlBindGroup);
++      pass.Draw(3);
++      pass.End();
++    }
++  } else {
++    const wgpu::RenderPassColorAttachment attachment{
++        .view = view,
++        .loadOp = wgpu::LoadOp::Clear,
++        .storeOp = wgpu::StoreOp::Store,
++    };
++    const wgpu::RenderPassDescriptor passDesc{
++        .label = "EFB copy render pass",
++        .colorAttachmentCount = 1,
++        .colorAttachments = &attachment,
++        .timestampWrites = webgpu::gpu_prof::pass_writes("Present blit"),
++    };
++    auto pass = encoder.BeginRenderPass(&passDesc);
++    const auto& viewport = request.viewport;
++    pass.SetViewport(viewport.left, viewport.top, viewport.width, viewport.height, 0.f, 1.f);
++    const auto x = scissor_coord(std::floor(viewport.left), width);
++    const auto y = scissor_coord(std::floor(viewport.top), height);
++    pass.SetScissorRect(x, y, scissor_coord(std::ceil(viewport.left + viewport.width), width) - x,
++                        scissor_coord(std::ceil(viewport.top + viewport.height), height) - y);
++
++    pass.SetPipeline(webgpu::copy_pipeline(snapshot.format));
++    pass.SetBindGroup(0, request.rmlBindGroup && !request.rmlOverlay ? request.rmlBindGroup
++                                                                     : webgpu::create_copy_bind_group(request.source));
+     pass.Draw(3);
++    if (request.rmlBindGroup && request.rmlOverlay) {
++      pass.SetPipeline(webgpu::copy_pipeline(snapshot.format, true));
++      pass.SetBindGroup(0, request.rmlBindGroup);
++      pass.Draw(3);
++    }
++    pass.End();
+   }
+-  pass.End();
+ 
+   if (request.primary && request.imguiDrawData) {
+     const wgpu::RenderPassColorAttachment imguiAttachment{
+diff -ruN a/lib/gfx/recording.cpp b/lib/gfx/recording.cpp
+--- a/lib/gfx/recording.cpp	2026-12-17 12:24:13.594618124 -0300
++++ b/lib/gfx/recording.cpp	2026-12-17 12:26:13.913567708 -0300
+@@ -24,6 +24,7 @@
+ #include <cmath>
+ #include <cstdlib>
+ #include <cstring>
++#include <mutex>
+ #include <new>
+ #include <optional>
+ #include <ranges>
+@@ -32,9 +33,16 @@
+ #include <utility>
+ #include <vector>
+ 
++#include <SDL3/SDL_video.h>
+ #include <magic_enum.hpp>
+ #include <tracy/Tracy.hpp>
+ 
++#ifdef AURORA_ENABLE_RMLUI
++namespace aurora::rmlui {
++bool rpi4_scene_backdrop_visible() noexcept;
++} // namespace aurora::rmlui
++#endif
++
+ namespace aurora::gfx {
+ using namespace detail;
+ 
+@@ -653,10 +661,94 @@
+       .viewport = viewport,
+   };
+ }
++
++// [Nookery-Pi4] Direct present: when the primary present is a 1:1 copy of the EFB on KMS, the frame's
++// last EFB pass renders straight into the swapchain image and the present blit (a full-screen copy,
++// ~2.3 ms at 1080p on V3D) goes away. Only a last pass that starts with a full color clear and has no
++// copy/snapshot/readback qualifies: every frame begins with a color+depth clear, so no later pass needs
++// what the EFB would have held. Opt-out: ACNATIVE_NO_DIRECT_PRESENT=1.
++struct Rpi4DirectPass {
++  const FramePacket* frame = nullptr;
++  const RenderPass* pass = nullptr;
++};
++std::mutex g_rpi4DirectMutex;
++std::array<Rpi4DirectPass, FrameSlotCount> g_rpi4DirectPasses{};
++bool g_rpi4DirectCandidate = false; // recording thread only
++
++bool rpi4_direct_present_enabled() {
++  static const bool enabled = [] {
++    const char* v = std::getenv("ACNATIVE_NO_DIRECT_PRESENT");
++    const char* driver = SDL_GetCurrentVideoDriver();
++    const bool on = !(v && v[0] == '1') && driver != nullptr && std::strcmp(driver, "kmsdrm") == 0;
++    Log.info("[rpi4] direct present: {}", on ? "on" : "off");
++    return on;
++  }();
++  return enabled;
++}
++
++void rpi4_set_direct_pass(const FramePacket* frame, const RenderPass* pass) {
++  std::lock_guard lock{g_rpi4DirectMutex};
++  for (auto& entry : g_rpi4DirectPasses) {
++    if (entry.frame == frame) {
++      entry.pass = pass;
++      return;
++    }
++  }
++  for (auto& entry : g_rpi4DirectPasses) {
++    if (entry.frame == nullptr) {
++      entry = {.frame = frame, .pass = pass};
++      return;
++    }
++  }
++}
++
++bool rpi4_direct_present_eligible(const FramePacket& frame, const RenderPass& pass) {
++  if (!rpi4_direct_present_enabled() || g_xfb.view || !frame.efb.xfb.state || frame.efb.layout.sampleCount != 1 ||
++      pass.msaaSamples != 1 || pass.discardable || pass.has_consumer()) {
++    return false;
++  }
++  const auto& color = pass.colorAttachments[SceneColorAttachmentIndex];
++  const bool clears = color.loadOp == wgpu::LoadOp::Clear || (color.loadOp == wgpu::LoadOp::Undefined && color.clear);
++  if (!clears || color.resolveView || color.view.Get() != frame.efb.color.view.Get()) {
++    return false;
++  }
++  const auto& xfb = frame.efb.xfb;
++  if (xfb.format != color.format || !(xfb.usage & wgpu::TextureUsage::RenderAttachment) ||
++      color.size.width != xfb.size.native_fb_width || color.size.height != xfb.size.native_fb_height) {
++    return false;
++  }
++  const auto viewport = webgpu::calculate_present_viewport(xfb.size.native_fb_width, xfb.size.native_fb_height,
++                                                           color.size.width, color.size.height);
++  if (viewport.left != 0.f || viewport.top != 0.f ||
++      std::lround(viewport.width) != static_cast<long>(color.size.width) ||
++      std::lround(viewport.height) != static_cast<long>(color.size.height)) {
++    return false;
++  }
++#ifdef AURORA_ENABLE_RMLUI
++  // A UI layer that blurs the scene samples the EFB after this pass.
++  if (rmlui::rpi4_scene_backdrop_visible()) {
++    return false;
++  }
++#endif
++  return true;
++}
+ } // namespace
+ 
+ namespace detail {
+ 
++bool rpi4_take_direct_pass(const FramePacket& frame, const RenderPass& pass) {
++  std::lock_guard lock{g_rpi4DirectMutex};
++  for (auto& entry : g_rpi4DirectPasses) {
++    if (entry.frame == &frame && entry.pass == &pass) {
++      entry.pass = nullptr;
++      return true;
++    }
++  }
++  return false;
++}
++
++bool rpi4_direct_present_candidate() noexcept { return g_rpi4DirectCandidate; }
++
+ void prepare_recording() {
+   if (g_recorder.normalRequested && webgpu::enable_normal_buffer()) {
+     g_recorder.normalRequested = false;
+@@ -671,6 +763,8 @@
+   }
+   g_recorder.packet = &packet;
+   g_recorder.frameSlot = frameSlot;
++  g_rpi4DirectCandidate = false;
++  rpi4_set_direct_pass(&packet, nullptr);
+   g_passSnapshotPools[frameSlot].used = 0;
+   g_presentPools[frameSlot].used = 0;
+   g_recorder.drawCallCount = 0;
+@@ -722,6 +816,13 @@
+       resample = !source.sampler;
+     }
+   }
++  if (resample && g_rpi4DirectCandidate) {
++    // [Nookery-Pi4] Direct present implies 1:1: the scene is already in the swapchain image.
++    if (!source.sampler) {
++      source.sampler = efb.present_source().sampler;
++    }
++    resample = !source.sampler;
++  }
+   auto request = record_present(efb.xfb, std::move(source), resample);
+   request.primary = true;
+   request.imguiDrawData = std::move(drawData);
+@@ -1519,6 +1620,10 @@
+     frame.uniforms.append_zeroes(gx::MaxUniformSize);
+     // The next frame's first EFB pass clears depth (begin_recording).
+     rpi4_discard_unread_depth(current_render_passes()[g_recorder.currentRenderPass], true);
++    // Decided before the pass reaches the render worker, which may encode it right away.
++    const auto& lastPass = current_render_passes()[g_recorder.currentRenderPass];
++    g_rpi4DirectCandidate = rpi4_direct_present_eligible(frame, lastPass);
++    rpi4_set_direct_pass(&frame, g_rpi4DirectCandidate ? &lastPass : nullptr);
+     enqueue_pass(frame, g_recorder.currentRenderPass);
+     g_recorder.currentRenderPass = UINT32_MAX;
+   }
+diff -ruN a/lib/rmlui.cpp b/lib/rmlui.cpp
+--- a/lib/rmlui.cpp	2026-12-17 12:24:13.597116992 -0300
++++ b/lib/rmlui.cpp	2026-12-17 12:27:20.633570244 -0300
+@@ -19,6 +19,10 @@
+ #include "rmlui/WebGPURenderInterface.hpp"
+ #include "webgpu/gpu.hpp"
+ 
++namespace aurora::gfx::detail {
++bool rpi4_direct_present_candidate() noexcept;
++} // namespace aurora::gfx::detail
++
+ namespace aurora::rmlui {
+ Rml::Context* g_context = nullptr;
+ FileInterface_SDL* g_fileInterface = nullptr;
+@@ -536,6 +540,9 @@
+       [](const auto&) -> InputResult { return {}; });
+ }
+ 
++// [Nookery-Pi4] Direct present (gfx/recording.cpp) is off while a visible UI layer samples the scene.
++bool rpi4_scene_backdrop_visible() noexcept { return context_has_visible_backdrop_filter(g_context); }
++
+ RecordedFrame record_frame(const webgpu::Viewport& presentViewport,
+                            const webgpu::TextureWithSampler& sceneSource) noexcept {
+   if (g_context == nullptr) {
+@@ -552,6 +559,11 @@
+   sync_context_metrics(dim);
+   g_context->Update();
+   const bool needsBackdrop = context_has_visible_backdrop_filter(g_context);
++  if (needsBackdrop && gfx::detail::rpi4_direct_present_candidate()) {
++    // [Nookery-Pi4] The layer became visible during Update(), after this frame's scene went straight to
++    // the swapchain: it shows from the next frame on, which falls back to the regular present.
++    return {};
++  }
+ 
+   auto* renderInterface = get_render_interface();
+   renderInterface->SetWindowSize(g_context->GetDimensions());
