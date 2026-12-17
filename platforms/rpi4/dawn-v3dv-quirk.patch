@@ -1,0 +1,131 @@
+diff --git a/src/dawn/native/vulkan/DeviceVk.cpp b/src/dawn/native/vulkan/DeviceVk.cpp
+index 85fd591..204f5cf 100644
+--- a/src/dawn/native/vulkan/DeviceVk.cpp
++++ b/src/dawn/native/vulkan/DeviceVk.cpp
+@@ -472,12 +472,18 @@ ResultOrError<VulkanDeviceKnobs> Device::CreateDevice(VkPhysicalDevice vkPhysica
+         usedKnobs.features.sampleRateShading = VK_TRUE;
+     }
+     // Required for core and compat WebGPU features.
+-    usedKnobs.features.fullDrawIndexUint32 = VK_TRUE;
++    // [Nookery-Pi4] Enable only what the driver has. PhysicalDevice already rejects any
++    // device missing these unless it is the V3DV quirk, so other GPUs still get VK_TRUE.
++    usedKnobs.features.fullDrawIndexUint32 = mDeviceInfo.features.fullDrawIndexUint32;
+     usedKnobs.features.fragmentStoresAndAtomics = VK_TRUE;
+-    usedKnobs.features.shaderUniformBufferArrayDynamicIndexing = VK_TRUE;
+-    usedKnobs.features.shaderStorageBufferArrayDynamicIndexing = VK_TRUE;
+-    usedKnobs.features.shaderSampledImageArrayDynamicIndexing = VK_TRUE;
+-    usedKnobs.features.shaderStorageImageArrayDynamicIndexing = VK_TRUE;
++    usedKnobs.features.shaderUniformBufferArrayDynamicIndexing =
++        mDeviceInfo.features.shaderUniformBufferArrayDynamicIndexing;
++    usedKnobs.features.shaderStorageBufferArrayDynamicIndexing =
++        mDeviceInfo.features.shaderStorageBufferArrayDynamicIndexing;
++    usedKnobs.features.shaderSampledImageArrayDynamicIndexing =
++        mDeviceInfo.features.shaderSampledImageArrayDynamicIndexing;
++    usedKnobs.features.shaderStorageImageArrayDynamicIndexing =
++        mDeviceInfo.features.shaderStorageImageArrayDynamicIndexing;
+ 
+     if (IsRobustnessEnabled()) {
+         usedKnobs.features.robustBufferAccess = VK_TRUE;
+diff --git a/src/dawn/native/vulkan/PhysicalDeviceVk.cpp b/src/dawn/native/vulkan/PhysicalDeviceVk.cpp
+index a91b535..b69772b 100644
+--- a/src/dawn/native/vulkan/PhysicalDeviceVk.cpp
++++ b/src/dawn/native/vulkan/PhysicalDeviceVk.cpp
+@@ -29,6 +29,7 @@
+ 
+ #include <algorithm>
+ #include <cstdint>
++#include <cstdlib>
+ #include <string>
+ #include <utility>
+ #include <vector>
+@@ -244,11 +245,30 @@ MaybeError PhysicalDevice::InitializeImpl() {
+             "textureCompressionASTC required.");
+     }
+ 
++    // [Nookery-Pi4] V3DV quirk (see PhysicalDeviceVk.h). Only Broadcom, only when the
++    // features are really missing, never when ACNATIVE_NO_V3DV_QUIRK=1.
++    {
++        const char* optOut = std::getenv("ACNATIVE_NO_V3DV_QUIRK");
++        const bool missingDynamicIndexing =
++            !mDeviceInfo.features.shaderUniformBufferArrayDynamicIndexing ||
++            !mDeviceInfo.features.shaderStorageBufferArrayDynamicIndexing ||
++            !mDeviceInfo.features.shaderSampledImageArrayDynamicIndexing ||
++            !mDeviceInfo.features.shaderStorageImageArrayDynamicIndexing;
++        mV3DVQuirk = mDeviceInfo.properties.vendorID == 0x14E4 &&
++                     (missingDynamicIndexing || !mDeviceInfo.features.fullDrawIndexUint32) &&
++                     !(optOut != nullptr && optOut[0] != '\0' && optOut[0] != '0');
++        if (mV3DVQuirk && mSupportsCoreFeatureLevel) {
++            // binding_array is force-disabled via DisableBindGroupLayoutEntryArraySize, and
++            // compat mode has no other dynamic indexing of descriptor arrays.
++            SetCoreNotSupported(DAWN_INTERNAL_ERROR("Vulkan V3DV quirk: compat mode only."));
++        }
++    }
++
+     // Needed for binding_array support.
+-    if (!mDeviceInfo.features.shaderUniformBufferArrayDynamicIndexing ||
+-        !mDeviceInfo.features.shaderStorageBufferArrayDynamicIndexing ||
+-        !mDeviceInfo.features.shaderSampledImageArrayDynamicIndexing ||
+-        !mDeviceInfo.features.shaderStorageImageArrayDynamicIndexing) {
++    if (!mV3DVQuirk && (!mDeviceInfo.features.shaderUniformBufferArrayDynamicIndexing ||
++                        !mDeviceInfo.features.shaderStorageBufferArrayDynamicIndexing ||
++                        !mDeviceInfo.features.shaderSampledImageArrayDynamicIndexing ||
++                        !mDeviceInfo.features.shaderStorageImageArrayDynamicIndexing)) {
+         return DAWN_INTERNAL_ERROR("Vulkan shaderUniform*ArrayDynamicIndexing required.");
+     }
+ 
+@@ -261,7 +281,9 @@ MaybeError PhysicalDevice::InitializeImpl() {
+         // always supported on Vulkan 1.1 devices so just leave it as required.
+         return DAWN_INTERNAL_ERROR("Vulkan fragmentStoresAndAtomics feature required.");
+     }
+-    if (!mDeviceInfo.features.fullDrawIndexUint32) {
++    // [Nookery-Pi4] V3DV: maxDrawIndexedIndexValue = 2^24-1. Aurora GX uses Uint16 indices
++    // and RmlUi/ImGui index small per-draw vertex ranges, so the cap is never reached.
++    if (!mV3DVQuirk && !mDeviceInfo.features.fullDrawIndexUint32) {
+         return DAWN_INTERNAL_ERROR("Vulkan fullDrawIndexUint32 feature required.");
+     }
+     if (mSupportsCoreFeatureLevel && !mDeviceInfo.features.imageCubeArray) {
+@@ -876,8 +898,14 @@ MaybeError PhysicalDevice::InitializeSupportedLimitsInternal(wgpu::FeatureLevel
+     // multisampling. Vulkan does not provide a reliable way of enforcing this so must potentially
+     // use another vec4f slot to emulate this behavior. So on any WebGPU Vulkan backend
+     // `maxVertexOutputComponents` must be no less than 72 = (16 * 4 + 8).
+-    if (vkLimits.maxVertexOutputComponents < baseLimits.v1.maxInterStageShaderVariables * 4 + 8 ||
+-        vkLimits.maxFragmentInputComponents < baseLimits.v1.maxInterStageShaderVariables * 4 + 8) {
++    // [Nookery-Pi4] V3DV exposes 64 components (14 usable variables < compat's 15). Aurora's
++    // GX shaders use at most 11 (normal + 2 colors + 8 texcoords), so report the real value.
++    const bool v3dvInterStageQuirk =
++        mV3DVQuirk && featureLevel == wgpu::FeatureLevel::Compatibility &&
++        std::min(vkLimits.maxVertexOutputComponents, vkLimits.maxFragmentInputComponents) >= 64;
++    if (!v3dvInterStageQuirk &&
++        (vkLimits.maxVertexOutputComponents < baseLimits.v1.maxInterStageShaderVariables * 4 + 8 ||
++         vkLimits.maxFragmentInputComponents < baseLimits.v1.maxInterStageShaderVariables * 4 + 8)) {
+         return DAWN_INTERNAL_ERROR("Insufficient Vulkan limits for maxInterStageShaderVariables");
+     }
+     // Reserve 1 for position and 1 for emulated fragment pixel center.
+@@ -1030,6 +1058,11 @@ void PhysicalDevice::SetupBackendDeviceToggles(dawn::platform::Platform* platfor
+     // Vulkan SPEC and drivers.
+     deviceToggles->Default(Toggle::UseTemporaryBufferInCompressedTextureToTextureCopy, true);
+ 
++    // [Nookery-Pi4] V3DV has no *ArrayDynamicIndexing: binding_array must stay unavailable.
++    if (mV3DVQuirk) {
++        deviceToggles->ForceSet(Toggle::DisableBindGroupLayoutEntryArraySize, true);
++    }
++
+     if (MayBeQualcommProprietary()) {
+         // dawn:1564, dawn:1897: Recording a compute pass after a render pass in the same command
+         // buffer frequently causes a crash on Qualcomm GPUs. To work around that bug, split the
+diff --git a/src/dawn/native/vulkan/PhysicalDeviceVk.h b/src/dawn/native/vulkan/PhysicalDeviceVk.h
+index 56b3332..87a15bb 100644
+--- a/src/dawn/native/vulkan/PhysicalDeviceVk.h
++++ b/src/dawn/native/vulkan/PhysicalDeviceVk.h
+@@ -134,6 +134,11 @@ class PhysicalDevice : public PhysicalDeviceBase {
+     bool mSupportsCoreFeatureLevel = true;
+     mutable std::unique_ptr<ErrorData> mCoreError;
+ 
++    // [Nookery-Pi4] Broadcom V3DV (Raspberry Pi 4) lacks *ArrayDynamicIndexing,
++    // fullDrawIndexUint32 and has 64 inter-stage components. Compat mode works
++    // without those when binding_array is disabled. Opt-out: ACNATIVE_NO_V3DV_QUIRK=1.
++    bool mV3DVQuirk = false;
++
+ #if DAWN_PLATFORM_IS(ANDROID)
+     std::unique_ptr<AHBFunctions> mAHBFunctions;
+ #endif  // DAWN_PLATFORM_IS(ANDROID)
