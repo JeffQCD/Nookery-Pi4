@@ -1,0 +1,38 @@
+diff -ruN a/lib/dawn/BackendBinding.cpp b/lib/dawn/BackendBinding.cpp
+--- a/lib/dawn/BackendBinding.cpp
++++ b/lib/dawn/BackendBinding.cpp
+@@ -39,6 +39,15 @@
+     desc->surface = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER, nullptr);
+     return std::move(desc);
+   }
++  if (SDL_strcmp(driver, "kmsdrm") == 0) {
++    // rpi4: straight to the display (VK_KHR_display) in the display's current mode.
++    auto desc = std::make_shared<wgpu::SurfaceSourceVulkanDisplay>();
++    if (const SDL_DisplayMode* mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window))) {
++      desc->width = static_cast<uint32_t>(mode->w);
++      desc->height = static_cast<uint32_t>(mode->h);
++    }
++    return std::move(desc);
++  }
+   if (SDL_strcmp(driver, "x11") == 0) {
+     std::shared_ptr<wgpu::SurfaceSourceXlibWindow> desc = std::make_shared<wgpu::SurfaceSourceXlibWindow>();
+     desc->display = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_X11_DISPLAY_POINTER, nullptr);
+diff -ruN a/lib/window.cpp b/lib/window.cpp
+--- a/lib/window.cpp
++++ b/lib/window.cpp
+@@ -378,6 +378,15 @@
+     flags |= SDL_WINDOW_FULLSCREEN;
+   }
+ #endif
++  // rpi4: without X11/Wayland (SDL "kmsdrm"), Dawn presents through VK_KHR_display. SDL only drops
++  // DRM master (so the Vulkan driver can take the display) and skips its own GBM/EGL modeset for
++  // Vulkan windows.
++  if (backend == BACKEND_VULKAN) {
++    const char* videoDriver = SDL_GetCurrentVideoDriver();
++    if (videoDriver != nullptr && SDL_strcmp(videoDriver, "kmsdrm") == 0) {
++      flags |= SDL_WINDOW_VULKAN;
++    }
++  }
+   auto width = static_cast<Sint32>(g_config.surface.width ? g_config.surface.width : g_config.windowWidth);
+   auto height = static_cast<Sint32>(g_config.surface.height ? g_config.surface.height : g_config.windowHeight);
+   if (width == 0 || height == 0) {

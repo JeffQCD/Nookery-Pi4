@@ -1,0 +1,355 @@
+--- a/src/dawn/dawn.json
++++ b/src/dawn/dawn.json
+@@ -4009,6 +4009,16 @@
+             {"name": "window", "type": "void", "annotation": "*"}
+         ]
+     },
++    "surface source vulkan display": {
++        "category": "structure",
++        "chained": "in",
++        "chain roots": ["surface descriptor"],
++        "tags": ["dawn", "native"],
++        "members": [
++            {"name": "width", "type": "uint32_t", "default": 0},
++            {"name": "height", "type": "uint32_t", "default": 0}
++        ]
++    },
+     "surface source xlib window": {
+         "category": "structure",
+         "chained": "in",
+@@ -4193,7 +4203,8 @@
+             {"value": 78, "name": "shared texture memory D3D12 resource descriptor", "tags": ["dawn", "native"]},
+             {"value": 79, "name": "request adapter options angle virtualization group", "tags": ["dawn", "native"]},
+             {"value": 80, "name": "pipeline layout resource table", "tags": ["dawn"]},
+-            {"value": 81, "name": "adapter properties drm", "tags": ["dawn", "native"]}
++            {"value": 81, "name": "adapter properties drm", "tags": ["dawn", "native"]},
++            {"value": 82, "name": "surface source vulkan display", "tags": ["dawn", "native"]}
+         ]
+     },
+     "texture": {
+--- a/src/dawn/dawn_wire.json
++++ b/src/dawn/dawn_wire.json
+@@ -245,7 +245,8 @@
+             "SurfaceSourceWaylandSurface",
+             "SurfaceSourceAndroidNativeWindow",
+             "SurfaceSourceXCBWindow",
+-            "SurfaceSourceSwitchNWindow"
++            "SurfaceSourceSwitchNWindow",
++            "SurfaceSourceVulkanDisplay"
+         ],
+         "client_side_commands": [
+             "AdapterCreateDevice",
+--- a/src/dawn/native/Surface.cpp
++++ b/src/dawn/native/Surface.cpp
+@@ -88,6 +88,9 @@
+         case Surface::Type::XlibWindow:
+             s->Append("XlibWindow");
+             break;
++        case Surface::Type::VulkanDisplay:
++            s->Append("VulkanDisplay");
++            break;
+         case Surface::Type::Undefined:
+             DAWN_UNREACHABLE();
+             break;
+@@ -120,7 +123,8 @@
+                   Branch<SurfaceDescriptorFromWindowsUWPSwapChainPanel>,
+                   Branch<SurfaceDescriptorFromWindowsWinUISwapChainPanel>,
+                   Branch<SurfaceSourceSwitchNWindow>,
+-                  Branch<SurfaceSourceXlibWindow>, Branch<SurfaceSourceWaylandSurface>>()));
++                  Branch<SurfaceSourceXlibWindow>, Branch<SurfaceSourceWaylandSurface>,
++                  Branch<SurfaceSourceVulkanDisplay>>()));
+     switch (type) {
+ #if DAWN_PLATFORM_IS(ANDROID)
+         case wgpu::SType::SurfaceSourceAndroidNativeWindow: {
+@@ -223,6 +227,10 @@
+             return descriptor;
+         }
+ #endif  // defined(DAWN_USE_X11)
++        case wgpu::SType::SurfaceSourceVulkanDisplay:
++            // Direct-to-display (VK_KHR_display, no window system). Only the Vulkan backend
++            // supports it; the size is a mode hint resolved when the VkSurfaceKHR is created.
++            return descriptor;
+         default:
+             return DAWN_VALIDATION_ERROR("Unsupported sType (%s)", type);
+     }
+@@ -317,7 +325,8 @@
+                 Branch<SurfaceDescriptorFromWindowsUWPSwapChainPanel>,
+                 Branch<SurfaceDescriptorFromWindowsWinUISwapChainPanel>,
+                 Branch<SurfaceSourceSwitchNWindow>,
+-                Branch<SurfaceSourceXlibWindow>, Branch<SurfaceSourceWaylandSurface>>()
++                Branch<SurfaceSourceXlibWindow>, Branch<SurfaceSourceWaylandSurface>,
++                Branch<SurfaceSourceVulkanDisplay>>()
+             .AcquireSuccess();
+     switch (type) {
+         case wgpu::SType::SurfaceSourceAndroidNativeWindow: {
+@@ -372,6 +381,13 @@
+             mWaylandSurface = subDesc->surface;
+             break;
+         }
++        case wgpu::SType::SurfaceSourceVulkanDisplay: {
++            auto* subDesc = descriptor.Get<SurfaceSourceVulkanDisplay>();
++            mType = Type::VulkanDisplay;
++            mDisplayWidth = subDesc->width;
++            mDisplayHeight = subDesc->height;
++            break;
++        }
+         case wgpu::SType::SurfaceSourceXlibWindow: {
+             auto* subDesc = descriptor.Get<SurfaceSourceXlibWindow>();
+             mType = Type::XlibWindow;
+@@ -488,6 +504,17 @@
+     return mXWindow;
+ }
+ 
++uint32_t Surface::GetDisplayWidth() const {
++    DAWN_CHECK(!IsError());
++    DAWN_CHECK(mType == Type::VulkanDisplay);
++    return mDisplayWidth;
++}
++uint32_t Surface::GetDisplayHeight() const {
++    DAWN_CHECK(!IsError());
++    DAWN_CHECK(mType == Type::VulkanDisplay);
++    return mDisplayHeight;
++}
++
+ MaybeError Surface::Configure(const SurfaceConfiguration* configIn) {
+     SurfaceConfiguration config = configIn->WithTrivialFrontendDefaults();
+     DAWN_CHECK(config.device);
+--- a/src/dawn/native/Surface.h
++++ b/src/dawn/native/Surface.h
+@@ -86,6 +86,7 @@
+         WindowsWinUISwapChainPanel,
+         SwitchNWindow,
+         XlibWindow,
++        VulkanDisplay,
+     };
+     Type GetType() const;
+     InstanceBase* GetInstance() const;
+@@ -121,6 +122,10 @@
+     void* GetXDisplay() const;
+     uint64_t GetXWindow() const;
+ 
++    // Valid to call if the type is VulkanDisplay (VK_KHR_display; 0 = display's current mode)
++    uint32_t GetDisplayWidth() const;
++    uint32_t GetDisplayHeight() const;
++
+     const std::string& GetLabel() const;
+ 
+     // Dawn API
+@@ -189,6 +194,10 @@
+     // Xlib
+     raw_ptr<void> mXDisplay = nullptr;
+     uint64_t mXWindow = 0;
++
++    // VulkanDisplay
++    uint32_t mDisplayWidth = 0;
++    uint32_t mDisplayHeight = 0;
+ };
+ 
+ // Not defined in webgpu_absl_format.h/cpp because you can't forward-declare a nested type.
+--- a/src/dawn/native/vulkan/SwapChainVk.cpp
++++ b/src/dawn/native/vulkan/SwapChainVk.cpp
+@@ -30,8 +30,10 @@
+ #include <algorithm>
+ #include <limits>
+ #include <utility>
++#include <vector>
+ 
+ #include "src/dawn/common/Compiler.h"
++#include "src/utils/log.h"
+ #include "src/dawn/common/Range.h"
+ #include "src/dawn/native/ChainUtils.h"
+ #include "src/dawn/native/Instance.h"
+@@ -750,6 +752,128 @@
+         }
+ #endif  // defined(DAWN_USE_X11)
+ 
++        case Surface::Type::VulkanDisplay: {
++            DAWN_INVALID_IF(!info.HasExt(InstanceExt::Display), "VK_KHR_display is not available.");
++            VkPhysicalDevice vkPhysicalDevice = physicalDevice->GetVkPhysicalDevice();
++
++            // First connected display.
++            uint32_t count = 0;
++            DAWN_TRY(CheckVkSuccess(
++                fn.GetPhysicalDeviceDisplayPropertiesKHR(vkPhysicalDevice, &count, nullptr),
++                "GetPhysicalDeviceDisplayPropertiesKHR"));
++            DAWN_INVALID_IF(count == 0, "VK_KHR_display: no display connected.");
++            std::vector<VkDisplayPropertiesKHR> displays(count);
++            DAWN_TRY(CheckVkSuccess(fn.GetPhysicalDeviceDisplayPropertiesKHR(
++                                        vkPhysicalDevice, &count, displays.data()),
++                                    "GetPhysicalDeviceDisplayPropertiesKHR"));
++            ::VkDisplayKHR display = displays[0].display;
++
++            // Mode: the requested size (the display's current mode, as SDL reports it) at the
++            // refresh closest to 60 Hz. Without a match, the largest mode up to 1920x1080 near
++            // 60 Hz (a 4K TV would otherwise get its 4096x2160 preferred mode).
++            count = 0;
++            DAWN_TRY(CheckVkSuccess(fn.GetDisplayModePropertiesKHR(vkPhysicalDevice, display,
++                                                                   &count, nullptr),
++                                    "GetDisplayModePropertiesKHR"));
++            DAWN_INVALID_IF(count == 0, "VK_KHR_display: display has no modes.");
++            std::vector<VkDisplayModePropertiesKHR> modes(count);
++            DAWN_TRY(CheckVkSuccess(fn.GetDisplayModePropertiesKHR(vkPhysicalDevice, display,
++                                                                   &count, modes.data()),
++                                    "GetDisplayModePropertiesKHR"));
++            const uint32_t wantW = surface->GetDisplayWidth();
++            const uint32_t wantH = surface->GetDisplayHeight();
++            auto refreshDist = [](const VkDisplayModePropertiesKHR& m) {
++                int64_t d = int64_t(m.parameters.refreshRate) - 60000;
++                return d < 0 ? -d : d;
++            };
++            const VkDisplayModePropertiesKHR* best = nullptr;
++            for (const auto& m : modes) {
++                const VkExtent2D& e = m.parameters.visibleRegion;
++                if (e.width == wantW && e.height == wantH &&
++                    (best == nullptr || refreshDist(m) < refreshDist(*best))) {
++                    best = &m;
++                }
++            }
++            if (best == nullptr) {
++                for (const auto& m : modes) {
++                    const VkExtent2D& e = m.parameters.visibleRegion;
++                    if (e.width > 1920 || e.height > 1080 || refreshDist(m) > 1500) {
++                        continue;
++                    }
++                    if (best == nullptr ||
++                        uint64_t(e.width) * e.height > uint64_t(best->parameters.visibleRegion.width) *
++                                                           best->parameters.visibleRegion.height) {
++                        best = &m;
++                    }
++                }
++            }
++            if (best == nullptr) {
++                best = &modes[0];
++            }
++
++            // First plane that can show this display.
++            count = 0;
++            DAWN_TRY(CheckVkSuccess(
++                fn.GetPhysicalDeviceDisplayPlanePropertiesKHR(vkPhysicalDevice, &count, nullptr),
++                "GetPhysicalDeviceDisplayPlanePropertiesKHR"));
++            std::vector<VkDisplayPlanePropertiesKHR> planes(count);
++            DAWN_TRY(CheckVkSuccess(fn.GetPhysicalDeviceDisplayPlanePropertiesKHR(
++                                        vkPhysicalDevice, &count, planes.data()),
++                                    "GetPhysicalDeviceDisplayPlanePropertiesKHR"));
++            uint32_t planeIndex = UINT32_MAX;
++            for (uint32_t i = 0; i < planes.size() && planeIndex == UINT32_MAX; ++i) {
++                if (planes[i].currentDisplay != VK_NULL_HANDLE &&
++                    planes[i].currentDisplay != display) {
++                    continue;
++                }
++                uint32_t n = 0;
++                DAWN_TRY(CheckVkSuccess(
++                    fn.GetDisplayPlaneSupportedDisplaysKHR(vkPhysicalDevice, i, &n, nullptr),
++                    "GetDisplayPlaneSupportedDisplaysKHR"));
++                std::vector<::VkDisplayKHR> supported(n);
++                DAWN_TRY(CheckVkSuccess(fn.GetDisplayPlaneSupportedDisplaysKHR(
++                                            vkPhysicalDevice, i, &n, supported.data()),
++                                        "GetDisplayPlaneSupportedDisplaysKHR"));
++                if (std::find(supported.begin(), supported.end(), display) != supported.end()) {
++                    planeIndex = i;
++                }
++            }
++            DAWN_INVALID_IF(planeIndex == UINT32_MAX, "VK_KHR_display: no plane for the display.");
++
++            VkDisplayPlaneCapabilitiesKHR planeCaps;
++            DAWN_TRY(CheckVkSuccess(fn.GetDisplayPlaneCapabilitiesKHR(
++                                        vkPhysicalDevice, best->displayMode, planeIndex, &planeCaps),
++                                    "GetDisplayPlaneCapabilitiesKHR"));
++            VkDisplayPlaneAlphaFlagBitsKHR alpha = VK_DISPLAY_PLANE_ALPHA_OPAQUE_BIT_KHR;
++            if (!(planeCaps.supportedAlpha & alpha)) {
++                alpha = static_cast<VkDisplayPlaneAlphaFlagBitsKHR>(
++                    planeCaps.supportedAlpha & (~planeCaps.supportedAlpha + 1));
++            }
++
++            VkDisplaySurfaceCreateInfoKHR createInfo;
++            createInfo.sType = VK_STRUCTURE_TYPE_DISPLAY_SURFACE_CREATE_INFO_KHR;
++            createInfo.pNext = nullptr;
++            createInfo.flags = 0;
++            createInfo.displayMode = best->displayMode;
++            createInfo.planeIndex = planeIndex;
++            createInfo.planeStackIndex = planes[planeIndex].currentStackIndex;
++            createInfo.transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
++            createInfo.globalAlpha = 1.0f;
++            createInfo.alphaMode = alpha;
++            createInfo.imageExtent = best->parameters.visibleRegion;
++
++            dawn::InfoLog() << "VK_KHR_display: " << createInfo.imageExtent.width << "x"
++                            << createInfo.imageExtent.height << "@"
++                            << best->parameters.refreshRate << "mHz plane " << planeIndex
++                            << " (requested " << wantW << "x" << wantH << ")";
++
++            VkSurfaceKHR vkSurface = VK_NULL_HANDLE;
++            DAWN_TRY(CheckVkSuccess(
++                fn.CreateDisplayPlaneSurfaceKHR(vkInstance, &createInfo, nullptr, &*vkSurface),
++                "CreateDisplayPlaneSurfaceKHR"));
++            return vkSurface;
++        }
++
+         default:
+             break;
+     }
+--- a/src/dawn/native/vulkan/VulkanExtensions.cpp
++++ b/src/dawn/native/vulkan/VulkanExtensions.cpp
+@@ -50,6 +50,7 @@
+     {InstanceExt::XlibSurface, "VK_KHR_xlib_surface"},
+     {InstanceExt::AndroidSurface, "VK_KHR_android_surface"},
+     {InstanceExt::ViSurface, "VK_NN_vi_surface"},
++    {InstanceExt::Display, "VK_KHR_display"},
+ 
+     {InstanceExt::DebugUtils, "VK_EXT_debug_utils"},
+     {InstanceExt::ValidationFeatures, "VK_EXT_validation_features"},
+@@ -104,6 +105,7 @@
+             case InstanceExt::XcbSurface:
+             case InstanceExt::XlibSurface:
+             case InstanceExt::ViSurface:
++            case InstanceExt::Display:
+                 hasDependencies = HasDep(InstanceExt::Surface);
+                 break;
+ 
+--- a/src/dawn/native/vulkan/VulkanExtensions.h
++++ b/src/dawn/native/vulkan/VulkanExtensions.h
+@@ -48,6 +48,7 @@
+     XlibSurface,
+     AndroidSurface,
+     ViSurface,
++    Display,
+ 
+     // Others
+     DebugUtils,
+--- a/src/dawn/native/vulkan/VulkanFunctions.cpp
++++ b/src/dawn/native/vulkan/VulkanFunctions.cpp
+@@ -233,6 +233,15 @@
+     }
+ #endif  // defined(DAWN_USE_X11)
+ 
++    if (globalInfo.HasExt(InstanceExt::Display)) {
++        GET_INSTANCE_PROC(GetPhysicalDeviceDisplayPropertiesKHR);
++        GET_INSTANCE_PROC(GetPhysicalDeviceDisplayPlanePropertiesKHR);
++        GET_INSTANCE_PROC(GetDisplayPlaneSupportedDisplaysKHR);
++        GET_INSTANCE_PROC(GetDisplayModePropertiesKHR);
++        GET_INSTANCE_PROC(GetDisplayPlaneCapabilitiesKHR);
++        GET_INSTANCE_PROC(CreateDisplayPlaneSurfaceKHR);
++    }
++
+ #if defined(VK_USE_PLATFORM_VI_NN)
+     if (globalInfo.HasExt(InstanceExt::ViSurface)) {
+         GET_INSTANCE_PROC(CreateViSurfaceNN);
+--- a/src/dawn/native/vulkan/VulkanFunctions.h
++++ b/src/dawn/native/vulkan/VulkanFunctions.h
+@@ -204,6 +204,16 @@
+     VkFn<PFN_vkCreateViSurfaceNN> CreateViSurfaceNN = nullptr;
+ #endif  // defined(VK_USE_PLATFORM_VI_NN)
+ 
++    // KHR_display
++    VkFn<PFN_vkGetPhysicalDeviceDisplayPropertiesKHR> GetPhysicalDeviceDisplayPropertiesKHR =
++        nullptr;
++    VkFn<PFN_vkGetPhysicalDeviceDisplayPlanePropertiesKHR>
++        GetPhysicalDeviceDisplayPlanePropertiesKHR = nullptr;
++    VkFn<PFN_vkGetDisplayPlaneSupportedDisplaysKHR> GetDisplayPlaneSupportedDisplaysKHR = nullptr;
++    VkFn<PFN_vkGetDisplayModePropertiesKHR> GetDisplayModePropertiesKHR = nullptr;
++    VkFn<PFN_vkGetDisplayPlaneCapabilitiesKHR> GetDisplayPlaneCapabilitiesKHR = nullptr;
++    VkFn<PFN_vkCreateDisplayPlaneSurfaceKHR> CreateDisplayPlaneSurfaceKHR = nullptr;
++
+     // ---------- Instance procs for device extensions
+ 
+     // VK_KHR_cooperative_matrix

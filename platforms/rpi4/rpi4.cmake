@@ -38,8 +38,13 @@ FetchContent_Declare(dawn
   EXCLUDE_FROM_ALL
   PATCH_COMMAND "${CMAKE_COMMAND}" -DPATCH_FILE=${_rpi4_dir}/dawn-v3dv-quirk.patch
                 -P "${_rpi4_dir}/apply_patch.cmake"
+        COMMAND "${CMAKE_COMMAND}" -DPATCH_FILE=${_rpi4_dir}/dawn-khr-display.patch
+                -P "${_rpi4_dir}/apply_patch.cmake"
 )
 message(STATUS "rpi4: Dawn from source with V3DV quirk patch (opt-out: ACNATIVE_NO_V3DV_QUIRK=1)")
+# dawn-khr-display.patch: wgpu::SurfaceSourceVulkanDisplay (VK_KHR_display, no window system), used
+# by aurora-kms.patch when SDL runs on KMSDRM. Under X11 nothing changes (opt-out: launch under X,
+# ACNATIVE_NO_KMS=1 in the launcher).
 
 # Benchmark harness (runtime opt-in: ACNATIVE_BENCH=<prefix>; see rpi4_bench.cpp). Attached with ld --wrap
 # once the acgc target exists, so no upstream source changes.
@@ -62,13 +67,16 @@ cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL _rpi4_attach_bench)
 # originals only in this build's aurora targets, so extern/aurora stays untouched and upstream builds
 # from the same checkout are unaffected. Runtime opt-outs: ACNATIVE_NO_IMGUI_SKIP=1,
 # ACNATIVE_NO_RESAMPLE_SKIP=1.
-set(_rpi4_aurora_patch "${_rpi4_dir}/aurora-present.patch")
-set(_rpi4_aurora_files "aurora_core:lib/imgui.cpp" "aurora_gx:lib/gfx/recording.cpp")
+# aurora-kms.patch: on SDL "kmsdrm" the window is created as a Vulkan window and the surface goes
+# straight to the display (VK_KHR_display) instead of through Xorg.
+set(_rpi4_aurora_patches "${_rpi4_dir}/aurora-present.patch" "${_rpi4_dir}/aurora-kms.patch")
+set(_rpi4_aurora_files "aurora_core:lib/imgui.cpp" "aurora_gx:lib/gfx/recording.cpp"
+    "aurora_core:lib/window.cpp" "aurora_core:lib/dawn/BackendBinding.cpp")
 function(_rpi4_patch_aurora)
   set(_aurora "${CMAKE_SOURCE_DIR}/extern/aurora")
   set(_out "${CMAKE_BINARY_DIR}/rpi4_aurora")
   file(REMOVE_RECURSE "${_out}")
-  set(_deps "${_rpi4_aurora_patch}")
+  set(_deps ${_rpi4_aurora_patches})
   foreach (_entry IN LISTS _rpi4_aurora_files)
     string(REPLACE ":" ";" _entry "${_entry}")
     list(GET _entry 1 _rel)
@@ -77,10 +85,12 @@ function(_rpi4_patch_aurora)
     list(APPEND _deps "${_aurora}/${_rel}")
   endforeach ()
   find_program(PATCH_EXE patch REQUIRED)
-  execute_process(COMMAND "${PATCH_EXE}" -p1 -N -s -d "${_out}" -i "${_rpi4_aurora_patch}" RESULT_VARIABLE _res)
-  if (NOT _res EQUAL 0)
-    message(FATAL_ERROR "rpi4: aurora-present.patch no longer applies to extern/aurora. Rebase it.")
-  endif ()
+  foreach (_patch IN LISTS _rpi4_aurora_patches)
+    execute_process(COMMAND "${PATCH_EXE}" -p1 -N -s -d "${_out}" -i "${_patch}" RESULT_VARIABLE _res)
+    if (NOT _res EQUAL 0)
+      message(FATAL_ERROR "rpi4: ${_patch} no longer applies to extern/aurora. Rebase it.")
+    endif ()
+  endforeach ()
   # Re-run configure when the patch or the upstream originals change.
   set_property(DIRECTORY "${CMAKE_SOURCE_DIR}" APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_deps})
   foreach (_entry IN LISTS _rpi4_aurora_files)
