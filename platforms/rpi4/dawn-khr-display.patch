@@ -148,8 +148,11 @@
  // Not defined in webgpu_absl_format.h/cpp because you can't forward-declare a nested type.
 --- a/src/dawn/native/vulkan/SwapChainVk.cpp
 +++ b/src/dawn/native/vulkan/SwapChainVk.cpp
-@@ -30,8 +30,10 @@
+@@ -28,10 +28,13 @@
+ #include "src/dawn/native/vulkan/SwapChainVk.h"
+ 
  #include <algorithm>
++#include <cstdlib>
  #include <limits>
  #include <utility>
 +#include <vector>
@@ -159,7 +162,36 @@
  #include "src/dawn/common/Range.h"
  #include "src/dawn/native/ChainUtils.h"
  #include "src/dawn/native/Instance.h"
-@@ -750,6 +752,128 @@
+@@ -211,6 +214,11 @@
+                                                              &count, AsVkArray(vkImages.data())),
+                             "GetSwapChainImages2"));
+ 
++    if (GetSurface()->GetType() == Surface::Type::VulkanDisplay) {
++        dawn::InfoLog() << "VK_KHR_display: swapchain images " << count << " (asked "
++                        << mConfig.targetImageCount << ")";
++    }
++
+     mImages.resize(count);
+     for (uint32_t i = 0; i < count; i++) {
+         mImages[i].image = vkImages[i];
+@@ -330,6 +338,16 @@
+                 surfaceInfo.capabilities.minImageCount <= surfaceInfo.capabilities.maxImageCount);
+     uint32_t targetCount = MinImageCountForPresentMode(config.presentMode);
+ 
++    // VK_KHR_display (KMS, rpi4): with 2 images in FIFO the acquire blocks until the next vblank,
++    // so a frame that misses one vblank waits for the following one too. A 3rd image lets the
++    // next frame start right away. Opt-out: ACNATIVE_NO_SWAP3=1.
++    if (GetSurface()->GetType() == Surface::Type::VulkanDisplay) {
++        const char* optOut = std::getenv("ACNATIVE_NO_SWAP3");
++        if (optOut == nullptr || optOut[0] != '1') {
++            targetCount = std::max(targetCount, 3u);
++        }
++    }
++
+     targetCount = std::max(targetCount, surfaceInfo.capabilities.minImageCount);
+     if (surfaceInfo.capabilities.maxImageCount != 0) {
+         targetCount = std::min(targetCount, surfaceInfo.capabilities.maxImageCount);
+@@ -750,6 +768,128 @@
          }
  #endif  // defined(DAWN_USE_X11)
  
