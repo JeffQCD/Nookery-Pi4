@@ -40,7 +40,7 @@
 
 extern "C" {
 bool __real_ac_aurora_begin_frame(void);
-void __real_ac_aurora_end_frame(void);
+void rpi4_pacing_end_frame(void);  // rpi4_pacing.cpp: calls __real_ac_aurora_end_frame
 void __real_aurora_end_frame(void);
 SDL_AudioStream* __real_SDL_OpenAudioDeviceStream(SDL_AudioDeviceID devid, const SDL_AudioSpec* spec,
                                                   SDL_AudioStreamCallback callback, void* userdata);
@@ -508,10 +508,10 @@ void __wrap_aurora_end_frame(void) {
 }
 
 void __wrap_ac_aurora_end_frame(void) {
-    if (!B.on) return __real_ac_aurora_end_frame();
+    if (!B.on) return rpi4_pacing_end_frame();
     B.end_enter = now_ns();
     B.submit_ns = 0;
-    __real_ac_aurora_end_frame();
+    rpi4_pacing_end_frame();
     // limiter = whole end_frame minus the Dawn submit/present part (read by the next begin)
     const u64 total = now_ns() - B.end_enter;
     B.limit_ns = total > B.submit_ns ? total - B.submit_ns : 0;

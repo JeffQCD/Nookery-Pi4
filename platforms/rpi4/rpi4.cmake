@@ -47,19 +47,24 @@ message(STATUS "rpi4: Dawn from source with V3DV quirk patch (opt-out: ACNATIVE_
 # ACNATIVE_NO_KMS=1 in the launcher).
 
 # Benchmark harness (runtime opt-in: ACNATIVE_BENCH=<prefix>; see rpi4_bench.cpp). Attached with ld --wrap
-# once the acgc target exists, so no upstream source changes.
+# once the acgc target exists, so no upstream source changes. rpi4_pacing.cpp (same hooks): on KMS with
+# vsync, skips the game's software frame limiter while the limit equals the display refresh, so the
+# vblank is the only clock (opt-out: ACNATIVE_NO_VSYNC_PACE=1).
 function(_rpi4_attach_bench)
   if (NOT TARGET acgc)
     message(FATAL_ERROR "rpi4: target acgc not found, cannot attach the benchmark harness")
   endif ()
-  target_sources(acgc PRIVATE "${_rpi4_dir}/rpi4_bench.cpp")
+  target_sources(acgc PRIVATE "${_rpi4_dir}/rpi4_bench.cpp" "${_rpi4_dir}/rpi4_pacing.cpp")
   target_link_options(acgc PRIVATE
     "LINKER:--wrap=ac_aurora_begin_frame"
     "LINKER:--wrap=ac_aurora_end_frame"
     "LINKER:--wrap=aurora_end_frame"
     "LINKER:--wrap=SDL_OpenAudioDeviceStream"
-    "LINKER:--wrap=PADRead")
+    "LINKER:--wrap=PADRead"
+    "LINKER:--wrap=aurora_initialize"
+    "LINKER:--wrap=aurora_enable_vsync")
   message(STATUS "rpi4: benchmark harness attached (ACNATIVE_BENCH=<prefix> to enable)")
+  message(STATUS "rpi4: vblank pacing on KMS (opt-out: ACNATIVE_NO_VSYNC_PACE=1)")
 endfunction()
 cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL _rpi4_attach_bench)
 
