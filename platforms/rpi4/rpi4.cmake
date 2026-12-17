@@ -74,7 +74,10 @@ cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL _rpi4_attach_bench)
 # ACNATIVE_NO_RESAMPLE_SKIP=1.
 # aurora-kms.patch: on SDL "kmsdrm" the window is created as a Vulkan window and the surface goes
 # straight to the display (VK_KHR_display) instead of through Xorg.
-set(_rpi4_aurora_patches "${_rpi4_dir}/aurora-present.patch" "${_rpi4_dir}/aurora-kms.patch")
+# aurora-depth-discard.patch: the EFB depth store is dropped when nothing reads it after the pass
+# (end of frame, or a copy that clears the whole depth). Opt-out: ACNATIVE_NO_DEPTH_DISCARD=1.
+set(_rpi4_aurora_patches "${_rpi4_dir}/aurora-present.patch" "${_rpi4_dir}/aurora-kms.patch"
+    "${_rpi4_dir}/aurora-depth-discard.patch")
 set(_rpi4_aurora_files "aurora_core:lib/imgui.cpp" "aurora_gx:lib/gfx/recording.cpp"
     "aurora_core:lib/window.cpp" "aurora_core:lib/dawn/BackendBinding.cpp")
 function(_rpi4_patch_aurora)
@@ -116,5 +119,6 @@ function(_rpi4_patch_aurora)
                                 PROPERTIES COMPILE_OPTIONS "-iquote;${_aurora}/${_reldir}")
   endforeach ()
   message(STATUS "rpi4: Aurora present patch (opt-out: ACNATIVE_NO_IMGUI_SKIP=1, ACNATIVE_NO_RESAMPLE_SKIP=1)")
+  message(STATUS "rpi4: EFB depth store discard (opt-out: ACNATIVE_NO_DEPTH_DISCARD=1)")
 endfunction()
 cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL _rpi4_patch_aurora)

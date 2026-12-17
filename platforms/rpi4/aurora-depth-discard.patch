@@ -1,0 +1,57 @@
+diff -ruN a/lib/gfx/recording.cpp b/lib/gfx/recording.cpp
+--- a/lib/gfx/recording.cpp
++++ b/lib/gfx/recording.cpp
+@@ -1070,6 +1070,28 @@
+   push_command(CommandType::SetScissor, Command::Data{.setScissor = g_recorder.cachedScissor});
+ }
+ 
++// [Nookery-Pi4] EFB depth that nothing reads after the pass is not written back to memory: every frame
++// starts with a depth clear, and a clearing copy over the whole target replaces it too, so only a
++// depth copy/snapshot of this pass or a continuation that loads it needs the store (a 1080p Depth32F
++// tile store is ~8 MB per pass on V3D). Opt-out: ACNATIVE_NO_DEPTH_DISCARD=1.
++static void rpi4_discard_unread_depth(RenderPass& pass, bool nextClearsDepth) {
++  static const bool enabled = [] {
++    const char* v = std::getenv("ACNATIVE_NO_DEPTH_DISCARD");
++    return !(v && v[0] == '1');
++  }();
++  if (!enabled || !nextClearsDepth || !pass.hasDepth || pass.hasStencil || pass.snapshotDepthDst ||
++      (pass.resolveTarget && gx::is_depth_format(pass.resolveFormat))) {
++    return;
++  }
++  pass.depthStoreOp = wgpu::StoreOp::Discard;
++}
++
++static bool rpi4_covers_target(const RenderPass& pass, ClipRect rect) {
++  const auto& size = pass.colorAttachments[SceneColorAttachmentIndex].size;
++  return rect.x <= 0 && rect.y <= 0 && static_cast<int64_t>(rect.x) + rect.width >= static_cast<int64_t>(size.width) &&
++         static_cast<int64_t>(rect.y) + rect.height >= static_cast<int64_t>(size.height);
++}
++
+ void resolve_pass_into(TextureHandle texture, ClipRect rect, bool clearColor, bool clearAlpha, bool clearDepth,
+                        Vec4<float> clearColorValue, float clearDepthValue, GXTexFmt resolveFormat,
+                        GXPixelFmt sourceFormat) {
+@@ -1087,6 +1109,7 @@
+       .opaqueAlpha = !gx::efb_has_alpha(sourceFormat),
+   };
+   prevPass.resolveUniformRange = push_uniform(uniforms);
++  rpi4_discard_unread_depth(prevPass, clearDepth && rpi4_covers_target(prevPass, rect));
+   enqueue_pass(current_frame_packet(), g_recorder.currentRenderPass);
+   resume_pass_after_copy(prevPass, rect, clearColor, clearAlpha, clearDepth, clearColorValue, clearDepthValue);
+ }
+@@ -1104,6 +1127,7 @@
+         acquire_xfb(static_cast<uint32_t>(right - left), static_cast<uint32_t>(bottom - top), color.format).texture;
+     prevPass.xfbRect = {.x = left, .y = top, .width = right - left, .height = bottom - top};
+   }
++  rpi4_discard_unread_depth(prevPass, clearDepth && rpi4_covers_target(prevPass, rect));
+   enqueue_pass(current_frame_packet(), g_recorder.currentRenderPass);
+   resume_pass_after_copy(prevPass, rect, clearColor, clearAlpha, clearDepth, clearColorValue, clearDepthValue);
+ }
+@@ -1493,6 +1517,8 @@
+   if (g_recorder.currentRenderPass != UINT32_MAX) {
+     auto& frame = current_frame_packet();
+     frame.uniforms.append_zeroes(gx::MaxUniformSize);
++    // The next frame's first EFB pass clears depth (begin_recording).
++    rpi4_discard_unread_depth(current_render_passes()[g_recorder.currentRenderPass], true);
+     enqueue_pass(frame, g_recorder.currentRenderPass);
+     g_recorder.currentRenderPass = UINT32_MAX;
+   }
