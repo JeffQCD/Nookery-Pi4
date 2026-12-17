@@ -1,0 +1,149 @@
+diff --git a/lib/gx/shader.cpp b/lib/gx/shader.cpp
+index 2d10095..363fc67 100644
+--- a/lib/gx/shader.cpp
++++ b/lib/gx/shader.cpp
+@@ -850,6 +850,19 @@ auto lighting_func(const ShaderConfig& config, const ColorChannelConfig& cc, u8
+ absl::flat_hash_set<gfx::ShaderRef> s_seenShaders;
+ } // namespace
+ 
++bool rpi4_tevreg_prewrap() noexcept; // shader_info.cpp (aurora-tevreg-prewrap.patch)
++
++// rpi4: the pre-wrapped uniform copy for a TEV register input that still holds its uniform value, or "".
++static std::string rpi4_prewrapped_arg(int reg, bool alpha, const ShaderInfo& info,
++                                       const std::array<bool, MaxTevRegs>& colorWritten,
++                                       const std::array<bool, MaxTevRegs>& alphaWritten) {
++  if (!rpi4_tevreg_prewrap() || reg < GX_TEVREG0 || reg > GX_TEVREG2 || !info.loadsTevReg.test(reg) ||
++      (alpha ? alphaWritten[reg] : colorWritten[reg])) {
++    return {};
++  }
++  return fmt::format("ubuf.tevreg{}w.{}", reg - 1, alpha ? "a" : "rgb");
++}
++
+ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlphaMode,
+                                 uint32_t normalAttachment) noexcept {
+   ZoneScoped;
+@@ -1056,6 +1069,8 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
+   static std::array regName{"prev"sv, "tevreg0"sv, "tevreg1"sv, "tevreg2"sv};
+   std::array<bool, MaxTevRegs> colorNormalized{};
+   std::array<bool, MaxTevRegs> alphaNormalized{};
++  std::array<bool, MaxTevRegs> colorWritten{};
++  std::array<bool, MaxTevRegs> alphaWritten{};
+   for (u32 idx = 0; idx < config.tevStageCount; ++idx) {
+     const auto& stage = config.tevStages[idx];
+     const auto color_arg = [&](GXTevColorArg arg) {
+@@ -1063,6 +1078,14 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
+       if (tev_color_arg_is_normalized(arg, colorNormalized, alphaNormalized)) {
+         return fmt::format("vec3f({})", value);
+       }
++      if (arg >= GX_CC_C0 && arg <= GX_CC_A2) {
++        const bool alpha = (arg - GX_CC_C0) & 1;
++        const auto wrapped =
++            rpi4_prewrapped_arg(GX_TEVREG0 + (arg - GX_CC_C0) / 2, alpha, info, colorWritten, alphaWritten);
++        if (!wrapped.empty()) {
++          return alpha ? fmt::format("vec3f({})", wrapped) : wrapped;
++        }
++      }
+       return fmt::format("tev_overflow_vec3f({})", value);
+     };
+     const bool alphaCompareColor =
+@@ -1079,6 +1102,7 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
+                                     color_arg(stage.colorPass.c), color_arg_reg(stage.colorPass.d, idx, config, stage));
+       fragmentFn += fmt::format("\n    // TEV stage {2}\n    {0} = vec4f({1}, {0}.a);", outReg, op, idx);
+       colorNormalized[stage.colorOp.outReg] = stage.colorOp.clamp;
++      colorWritten[stage.colorOp.outReg] = true;
+     }
+     {
+       const auto alpha_arg = [&](GXTevAlphaArg arg) {
+@@ -1086,6 +1110,13 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
+         if (tev_alpha_arg_is_normalized(arg, alphaNormalized)) {
+           return value;
+         }
++        if (arg >= GX_CA_A0 && arg <= GX_CA_A2) {
++          auto wrapped =
++              rpi4_prewrapped_arg(GX_TEVREG0 + (arg - GX_CA_A0), true, info, colorWritten, alphaWritten);
++          if (!wrapped.empty()) {
++            return wrapped;
++          }
++        }
+         return fmt::format("tev_overflow_f32({})", value);
+       };
+       std::string_view outReg = regName[stage.alphaOp.outReg];
+@@ -1096,6 +1127,7 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
+           alpha_arg(stage.alphaPass.c), alpha_arg_reg(stage.alphaPass.d, idx, config, stage));
+       fragmentFn += fmt::format("\n    {0}.a = {1};", outReg, op);
+       alphaNormalized[stage.alphaOp.outReg] = stage.alphaOp.clamp;
++      alphaWritten[stage.alphaOp.outReg] = true;
+     }
+   }
+ 
+@@ -1123,6 +1155,14 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
+       fragmentFnPre += fmt::format("\n    var tevreg{0}: vec4f;", i - 1);
+     }
+   }
++  if (rpi4_tevreg_prewrap()) {
++    // Same order as build_uniform: after every loaded register.
++    for (int i = 1 /* Skip TEVPREV */; i < info.loadsTevReg.size(); ++i) {
++      if (info.loadsTevReg.test(i)) {
++        uniBufAttrs += fmt::format("\n    tevreg{}w: vec4f,", i - 1);
++      }
++    }
++  }
+ 
+   if (info.lightingEnabled) {
+     uniBufAttrs += fmt::format(FMT_STRING(R"""(
+diff --git a/lib/gx/shader_info.cpp b/lib/gx/shader_info.cpp
+index bccde64..8c2791e 100644
+--- a/lib/gx/shader_info.cpp
++++ b/lib/gx/shader_info.cpp
+@@ -4,10 +4,32 @@
+ 
+ #include <atomic>
+ #include <cmath>
++#include <cstdlib>
+ 
+ #include <tracy/Tracy.hpp>
+ 
+ namespace aurora::gx {
++// rpi4 (aurora-tevreg-prewrap.patch): TEV registers still holding their uniform value get a copy with the 8-bit
++// input wrap (tev_overflow in the generated WGSL) already applied, so the fragment shader does not redo that math
++// for every fragment. The CPU repeats the GPU's float operations (no FMA), so the uniform equals the shader's
++// tev_overflow bit for bit; the driver may still round the following mix differently (measured on V3D: at most
++// 1/255 on about 1 pixel every 6 frames, wherever the value sits on a rounding tie, not a fixed pixel).
++// Opt-out: ACNATIVE_NO_TEVREG_PREWRAP=1.
++bool rpi4_tevreg_prewrap() noexcept {
++  static const bool enabled = std::getenv("ACNATIVE_NO_TEVREG_PREWRAP") == nullptr;
++  return enabled;
++}
++
++#pragma clang fp contract(off)
++static float rpi4_tev_wrap(float in) noexcept {
++  // WGSL: (in * 255.0 - floor(in * 255.0 / 256.0) * 256.0) / 255.0; division by a constant becomes a multiply by
++  // its reciprocal in the driver (exact for 256).
++  const float byteSpace = in * 255.0f;
++  const float q = std::floor(byteSpace * (1.0f / 256.0f));
++  return (byteSpace - q * 256.0f) * (1.0f / 255.0f);
++}
++#pragma clang fp contract(on)
++
+ namespace {
+ constexpr Module Log{"aurora::gx"};
+ 
+@@ -513,6 +535,18 @@ static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info) noexcept {
+       buf.append(g_gxState.colorRegs[i]);
+     }
+   }
++  if (rpi4_tevreg_prewrap()) {
++    for (int i = 1 /* Skip TEVPREV */; i < info.loadsTevReg.size(); ++i) {
++      if (info.loadsTevReg.test(i)) {
++        auto wrapped = g_gxState.colorRegs[i];
++        wrapped[0] = rpi4_tev_wrap(wrapped[0]);
++        wrapped[1] = rpi4_tev_wrap(wrapped[1]);
++        wrapped[2] = rpi4_tev_wrap(wrapped[2]);
++        wrapped[3] = rpi4_tev_wrap(wrapped[3]);
++        buf.append(wrapped);
++      }
++    }
++  }
+   if (info.lightingEnabled) {
+     // Lights
+     static_assert(sizeof(g_gxState.lights) == 80 * GX::MaxLights);

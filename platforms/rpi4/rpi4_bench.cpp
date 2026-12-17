@@ -103,6 +103,11 @@ struct Bench {
     bool input_on = false;
     uint32_t pad_reads = 0;
 
+    // frame-locked screenshots (ACNATIVE_BENCH_SHOT_FRAMES="N1 N2...", PADRead counts; with ACNATIVE_BENCH_SHOT_CMD)
+    std::vector<uint32_t> shot_frames;
+    size_t next_shot = 0;
+    std::string shot_cmd;
+
     // per-second sampler
     std::thread sampler;
     std::atomic<bool> stop{false};
@@ -434,6 +439,15 @@ struct Init {
         B.fps = env_d("ACNATIVE_BENCH_FPS", 60);
         B.frames.resize(200000);
         if (const char* in = getenv("ACNATIVE_BENCH_INPUT"); in && *in) load_input(in);
+        if (const char* sf = getenv("ACNATIVE_BENCH_SHOT_FRAMES"); sf && *sf) {
+            for (char* e = nullptr;; sf = e) {
+                const unsigned long v = strtoul(sf, &e, 10);
+                if (e == sf) break;
+                B.shot_frames.push_back((uint32_t)v);
+            }
+            std::sort(B.shot_frames.begin(), B.shot_frames.end());
+            if (const char* c = getenv("ACNATIVE_BENCH_SHOT_CMD")) B.shot_cmd = c;
+        }
         B.sec = fopen((B.prefix + ".sec.csv").c_str(), "w");
         if (!B.sec) {
             fprintf(stderr, "[bench] cannot write %s.sec.csv, bench disabled\n", p);
@@ -512,6 +526,16 @@ void __wrap_ac_aurora_end_frame(void) {
     B.end_enter = now_ns();
     B.submit_ns = 0;
     rpi4_pacing_end_frame();
+    // Frame-locked screenshot: the input script is per PADRead, so the same count is the same game frame in every
+    // run. The game thread stops until the frame just presented is on scanout (no newer present can replace it).
+    if (B.next_shot < B.shot_frames.size() && B.input_on && B.pad_reads >= B.shot_frames[B.next_shot] &&
+        !B.shot_cmd.empty()) {
+        const uint32_t f = B.shot_frames[B.next_shot++];
+        usleep(150000);
+        const std::string cmd = B.shot_cmd + " '" + B.prefix + ".f" + std::to_string(f) + ".ppm' >/dev/null 2>&1";
+        if (system(cmd.c_str()) != 0) fprintf(stderr, "[bench] shot at frame %u failed\n", f);
+        B.end_enter = now_ns();  // keep the pause out of this frame's limiter time
+    }
     // limiter = whole end_frame minus the Dawn submit/present part (read by the next begin)
     const u64 total = now_ns() - B.end_enter;
     B.limit_ns = total > B.submit_ns ? total - B.submit_ns : 0;
