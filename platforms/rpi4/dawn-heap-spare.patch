@@ -1,0 +1,158 @@
+--- a/src/dawn/native/vulkan/ResourceMemoryAllocatorVk.cpp
++++ b/src/dawn/native/vulkan/ResourceMemoryAllocatorVk.cpp
+@@ -28,8 +28,12 @@
+ #include "src/dawn/native/vulkan/ResourceMemoryAllocatorVk.h"
+ 
+ #include <algorithm>
++#include <condition_variable>
++#include <cstdlib>
++#include <mutex>
+ #include <optional>
+ #include <string>
++#include <thread>
+ #include <utility>
+ 
+ #include "absl/strings/str_format.h"
+@@ -48,6 +52,18 @@
+ 
+ namespace {
+ 
++// [Nookery-Pi4] Spare heap for the buddy allocator on V3DV (Broadcom). vkAllocateMemory of a new
++// 8 MiB heap costs ~8 ms there (the kernel zeroes and pins every page of the BO), and it happens
++// in-frame when HD texture streaming fills the current heap. A background thread keeps one heap of
++// the block size ready, so the frame takes it at no cost. Opt-out: ACNATIVE_NO_HEAP_SPARE=1.
++bool HeapSpareEnabled(const Device* device) {
++    static const bool optOut = [] {
++        const char* v = std::getenv("ACNATIVE_NO_HEAP_SPARE");
++        return v != nullptr && v[0] != '\0' && v[0] != '0';
++    }();
++    return !optOut && device->GetDeviceInfo().properties.vendorID == 0x14E4;
++}
++
+ VkDeviceSize GetMaxSuballocationSize(VkDeviceSize heapBlockSize) {
+     // Have each bucket of the buddy system allocate at least some resource of the maximum
+     // size
+@@ -82,13 +98,27 @@
+               std::min(uint64_t(1) << Log2(mMaxHeapSize), heapBlockSize),
+               &mPooledMemoryAllocator) {
+         DAWN_ASSERT(IsPowerOfTwo(heapBlockSize));
++        mSpareEnabled = HeapSpareEnabled(device);
+     }
+-    ~SingleTypeAllocator() override = default;
++    ~SingleTypeAllocator() override { StopSpareThread(); }
+ 
+     bool IsLazyMemoryType() const { return mIsLazyMemoryType; }
+ 
+     // Frees any heaps that are unused and waiting to be recycled by the pool allocator.
+-    void FreeRecycledMemory() { mPooledMemoryAllocator.FreeRecycledAllocations(); }
++    void FreeRecycledMemory() {
++        // [Nookery-Pi4] The spare heap goes too (device teardown or ReduceMemoryUsage); the next
++        // block-size allocation starts the thread again.
++        StopSpareThread();
++        std::unique_ptr<ResourceHeapBase> spare;
++        {
++            std::lock_guard<std::mutex> lock(mSpareMutex);
++            spare = std::move(mSpare);
++        }
++        if (spare != nullptr) {
++            DeallocateResourceHeap(std::move(spare));
++        }
++        mPooledMemoryAllocator.FreeRecycledAllocations();
++    }
+ 
+     ResultOrError<ResourceMemoryAllocation> AllocateMemory(uint64_t size, uint64_t alignment) {
+         return mBuddySystem.Allocate(size, alignment, mIsLazyMemoryType);
+@@ -99,7 +129,28 @@
+     }
+ 
+     // Implementation of the MemoryAllocator interface to be a client of BuddyMemoryAllocator
++    // Only the buddy system (through the pool, when the pool is empty) calls this, always with the
++    // heap block size.
+     ResultOrError<std::unique_ptr<ResourceHeapBase>> AllocateResourceHeap(uint64_t size) override {
++        if (mSpareEnabled) {
++            std::unique_lock<std::mutex> lock(mSpareMutex);
++            if (!mSpareThread.joinable()) {
++                mSpareStop = false;
++                mSpareThread = std::thread([this] { SpareThreadMain(); });
++            }
++            // A heap of this size already being made is closer to done than a new one.
++            mSpareCv.wait(lock, [&] { return !(mSpareBusy && mSpareSize == size); });
++            std::unique_ptr<ResourceHeapBase> heap;
++            if (mSpare != nullptr && mSpareSize == size) {
++                heap = std::move(mSpare);
++            }
++            mSpareSize = size;
++            mSpareWanted = true;
++            mSpareCv.notify_all();
++            if (heap != nullptr) {
++                return std::move(heap);
++            }
++        }
+         return AllocateResourceHeapForImage(size, VK_NULL_HANDLE);
+     }
+ 
+@@ -146,6 +197,47 @@
+     }
+ 
+   private:
++    // [Nookery-Pi4] Makes one heap of mSpareSize whenever it is wanted and none is held.
++    // vkAllocateMemory needs no external synchronization; the allocation trackers lock.
++    void SpareThreadMain() {
++        std::unique_lock<std::mutex> lock(mSpareMutex);
++        while (true) {
++            mSpareCv.wait(lock, [&] { return mSpareStop || (mSpareWanted && mSpare == nullptr); });
++            if (mSpareStop) {
++                return;
++            }
++            const uint64_t size = mSpareSize;
++            mSpareWanted = false;
++            mSpareBusy = true;
++            lock.unlock();
++            auto result = AllocateResourceHeapForImage(size, VK_NULL_HANDLE);
++            std::unique_ptr<ResourceHeapBase> heap;
++            if (result.IsSuccess()) {
++                heap = result.AcquireSuccess();
++            } else {
++                // No spare (e.g. out of memory): the frame allocates itself and reports the error.
++                result.AcquireError();
++            }
++            lock.lock();
++            mSpareBusy = false;
++            mSpare = std::move(heap);
++            mSpareCv.notify_all();
++        }
++    }
++
++    void StopSpareThread() {
++        std::thread thread;
++        {
++            std::lock_guard<std::mutex> lock(mSpareMutex);
++            mSpareStop = true;
++            thread = std::move(mSpareThread);
++        }
++        mSpareCv.notify_all();
++        if (thread.joinable()) {
++            thread.join();
++        }
++    }
++
+     raw_ptr<Device> mDevice;
+     raw_ptr<ResourceMemoryAllocator> mResourceMemoryAllocator;
+     size_t mMemoryTypeIndex;
+@@ -153,6 +245,16 @@
+     VkDeviceSize mMaxHeapSize;
+     PooledResourceMemoryAllocator mPooledMemoryAllocator;
+     BuddyMemoryAllocator mBuddySystem;
++
++    bool mSpareEnabled = false;
++    std::mutex mSpareMutex;
++    std::condition_variable mSpareCv;
++    std::thread mSpareThread;
++    std::unique_ptr<ResourceHeapBase> mSpare;
++    uint64_t mSpareSize = 0;
++    bool mSpareWanted = false;
++    bool mSpareBusy = false;
++    bool mSpareStop = false;
+ };
+ 
+ VkDeviceSize ResourceMemoryAllocator::GetHeapBlockSize(const DawnDeviceAllocatorControl* control) {

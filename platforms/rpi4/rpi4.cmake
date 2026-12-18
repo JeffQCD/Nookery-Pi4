@@ -40,11 +40,16 @@ FetchContent_Declare(dawn
                 -P "${_rpi4_dir}/apply_patch.cmake"
         COMMAND "${CMAKE_COMMAND}" -DPATCH_FILE=${_rpi4_dir}/dawn-khr-display.patch
                 -P "${_rpi4_dir}/apply_patch.cmake"
+        COMMAND "${CMAKE_COMMAND}" -DPATCH_FILE=${_rpi4_dir}/dawn-heap-spare.patch
+                -P "${_rpi4_dir}/apply_patch.cmake"
 )
 message(STATUS "rpi4: Dawn from source with V3DV quirk patch (opt-out: ACNATIVE_NO_V3DV_QUIRK=1)")
 # dawn-khr-display.patch: wgpu::SurfaceSourceVulkanDisplay (VK_KHR_display, no window system), used
 # by aurora-kms.patch when SDL runs on KMSDRM. Under X11 nothing changes (opt-out: launch under X,
 # ACNATIVE_NO_KMS=1 in the launcher).
+# dawn-heap-spare.patch: on V3DV a background thread keeps one spare memory heap of the buddy block size
+# (8 MiB), so HD texture streaming never pays the ~8 ms vkAllocateMemory in-frame
+# (opt-out: ACNATIVE_NO_HEAP_SPARE=1).
 
 # Benchmark harness (runtime opt-in: ACNATIVE_BENCH=<prefix>; see rpi4_bench.cpp). Attached with ld --wrap
 # once the acgc target exists, so no upstream source changes. rpi4_pacing.cpp (same hooks): on KMS with
