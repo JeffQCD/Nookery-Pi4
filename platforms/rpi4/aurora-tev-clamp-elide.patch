@@ -1,0 +1,215 @@
+diff --git a/lib/gx/shader.cpp b/lib/gx/shader.cpp
+--- a/lib/gx/shader.cpp
++++ b/lib/gx/shader.cpp
+@@ -10,6 +10,7 @@
+ #include <dolphin/gx/GXEnum.h>
+ 
+ #include <absl/container/flat_hash_set.h>
++#include <cstdlib>
+ #include <mutex>
+ #include <string_view>
+ #include <utility>
+@@ -541,6 +542,49 @@
+   }
+ }
+ 
++// rpi4 (aurora-tev-clamp-elide.patch): the [0, 1] clamp of a TEV stage is dropped when its result is provably in
++// [0, 1] already, so the QPU skips an fmax + fmin per component. Only two shapes are elided, both exact under
++// round-to-nearest: mix(0, b, c) + 0 (the product b * c of two values in [0, 1] cannot round out of [0, 1]) and
++// mix(0, 0, c) + d (just d). Inputs count as [0, 1] only when that is certain: constants, konst colors (u8 / 255),
++// pre-wrapped TEV registers (k / 255 wrapped to 8 bits stays in [0, 1] for every 11-bit k, checked exhaustively)
++// and registers this shader wrote with a clamped stage. Texture samples (float formats exist) and rasterized
++// colors (interpolation may overshoot by an ulp) never count. Opt-out: ACNATIVE_NO_TEV_CLAMP_ELIDE=1.
++bool rpi4_tev_clamp_elide() noexcept {
++  static const bool enabled = std::getenv("ACNATIVE_NO_TEV_CLAMP_ELIDE") == nullptr;
++  return enabled;
++}
++
++// Alpha compare on x = clamp(alpha) * 255 (in [0, 255]) instead of u32(round(x)). WGSL round() rounds half to even,
++// so round(x) >= k <=> x >= k - 0.5 for even k and x > k - 0.5 for odd k: the same pass/fail for every x, without
++// the round and the float-to-uint conversion.
++std::string rpi4_alpha_ge(u32 k) {
++  return fmt::format("(alphaCompare {} {:.1f})", k % 2 == 0 ? ">=" : ">", k - 0.5);
++}
++
++AlphaCompareExpr rpi4_alpha_compare(GXCompare comp, u8 ref) {
++  const auto plain = alpha_compare(comp, ref);
++  if (!rpi4_tev_clamp_elide() || plain.constant != -1) {
++    return plain;
++  }
++  const u32 k = ref;
++  switch (comp) {
++  case GX_LESS:
++    return {fmt::format("(!{})", rpi4_alpha_ge(k)), -1};
++  case GX_LEQUAL:
++    return {fmt::format("(!{})", rpi4_alpha_ge(k + 1)), -1};
++  case GX_EQUAL:
++    return {fmt::format("({} && !{})", rpi4_alpha_ge(k), rpi4_alpha_ge(k + 1)), -1};
++  case GX_NEQUAL:
++    return {fmt::format("(!{} || {})", rpi4_alpha_ge(k), rpi4_alpha_ge(k + 1)), -1};
++  case GX_GEQUAL:
++    return {rpi4_alpha_ge(k), -1};
++  case GX_GREATER:
++    return {rpi4_alpha_ge(k + 1), -1};
++  default:
++    return plain;
++  }
++}
++
+ std::string_view tev_scale(GXTevScale scale) {
+   switch (scale) {
+     DEFAULT_FATAL("invalid tev scale {}", underlying(scale));
+@@ -863,6 +907,14 @@
+   return fmt::format("ubuf.tevreg{}w.{}", reg - 1, alpha ? "a" : "rgb");
+ }
+ 
++static bool rpi4_tev_unit_result(GXTevOp op, GXTevBias bias, GXTevScale scale, bool aZero, bool bZero, bool dZero,
++                                 bool bUnit, bool cUnit, bool dUnit) noexcept {
++  if (!rpi4_tev_clamp_elide() || op != GX_TEV_ADD || bias != GX_TB_ZERO || scale != GX_CS_SCALE_1 || !aZero) {
++    return false;
++  }
++  return dZero ? bUnit && cUnit : bZero && cUnit && dUnit;
++}
++
+ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlphaMode,
+                                 uint32_t normalAttachment) noexcept {
+   ZoneScoped;
+@@ -1071,8 +1123,57 @@
+   std::array<bool, MaxTevRegs> alphaNormalized{};
+   std::array<bool, MaxTevRegs> colorWritten{};
+   std::array<bool, MaxTevRegs> alphaWritten{};
++  // rpi4 (aurora-tev-clamp-elide.patch): registers whose current value is in [0, 1] (written by a clamped stage).
++  std::array<bool, MaxTevRegs> colorUnit{};
++  std::array<bool, MaxTevRegs> alphaUnit{};
+   for (u32 idx = 0; idx < config.tevStageCount; ++idx) {
+     const auto& stage = config.tevStages[idx];
++    // wrapped: the input goes through color_arg/alpha_arg (prewrap or tev_overflow); d is read raw.
++    const auto color_unit = [&](GXTevColorArg arg, bool wrapped) {
++      switch (arg) {
++      case GX_CC_ONE:
++      case GX_CC_HALF:
++      case GX_CC_KONST:
++      case GX_CC_ZERO:
++        return true;
++      case GX_CC_CPREV:
++      case GX_CC_APREV:
++      case GX_CC_C0:
++      case GX_CC_A0:
++      case GX_CC_C1:
++      case GX_CC_A1:
++      case GX_CC_C2:
++      case GX_CC_A2: {
++        const int reg = arg / 2;
++        const bool alpha = arg & 1;
++        if (alpha ? alphaWritten[reg] : colorWritten[reg]) {
++          return alpha ? alphaUnit[reg] : colorUnit[reg];
++        }
++        return wrapped && !rpi4_prewrapped_arg(reg, alpha, info, colorWritten, alphaWritten).empty();
++      }
++      default:
++        return false;
++      }
++    };
++    const auto alpha_unit = [&](GXTevAlphaArg arg, bool wrapped) {
++      switch (arg) {
++      case GX_CA_KONST:
++      case GX_CA_ZERO:
++        return true;
++      case GX_CA_APREV:
++      case GX_CA_A0:
++      case GX_CA_A1:
++      case GX_CA_A2: {
++        const int reg = arg - GX_CA_APREV;
++        if (alphaWritten[reg]) {
++          return alphaUnit[reg];
++        }
++        return wrapped && !rpi4_prewrapped_arg(reg, true, info, colorWritten, alphaWritten).empty();
++      }
++      default:
++        return false;
++      }
++    };
+     const auto color_arg = [&](GXTevColorArg arg) {
+       auto value = color_arg_reg(arg, idx, config, stage);
+       if (tev_color_arg_is_normalized(arg, colorNormalized, alphaNormalized)) {
+@@ -1097,11 +1198,22 @@
+     }
+     {
+       std::string_view outReg = regName[stage.colorOp.outReg];
+-      std::string op = tev_color_op(stage.colorOp.op, tev_bias(stage.colorOp.bias), tev_scale(stage.colorOp.scale),
+-                                    stage.colorOp.clamp, color_arg(stage.colorPass.a), color_arg(stage.colorPass.b),
+-                                    color_arg(stage.colorPass.c), color_arg_reg(stage.colorPass.d, idx, config, stage));
++      const auto& cp = stage.colorPass;
++      const bool elide =
++          stage.colorOp.clamp &&
++          rpi4_tev_unit_result(stage.colorOp.op, stage.colorOp.bias, stage.colorOp.scale, cp.a == GX_CC_ZERO,
++                               cp.b == GX_CC_ZERO, cp.d == GX_CC_ZERO, color_unit(cp.b, true),
++                               color_unit(cp.c, true), color_unit(cp.d, false));
++      std::string op =
++          elide ? tev_op(stage.colorOp.op, tev_bias(stage.colorOp.bias), tev_scale(stage.colorOp.scale),
++                         color_arg(cp.a), color_arg(cp.b), color_arg(cp.c),
++                         color_arg_reg(cp.d, idx, config, stage), "vec3(0)"sv)
++                : tev_color_op(stage.colorOp.op, tev_bias(stage.colorOp.bias), tev_scale(stage.colorOp.scale),
++                               stage.colorOp.clamp, color_arg(cp.a), color_arg(cp.b), color_arg(cp.c),
++                               color_arg_reg(cp.d, idx, config, stage));
+       fragmentFn += fmt::format("\n    // TEV stage {2}\n    {0} = vec4f({1}, {0}.a);", outReg, op, idx);
+       colorNormalized[stage.colorOp.outReg] = stage.colorOp.clamp;
++      colorUnit[stage.colorOp.outReg] = stage.colorOp.clamp;
+       colorWritten[stage.colorOp.outReg] = true;
+     }
+     {
+@@ -1120,13 +1232,24 @@
+         return fmt::format("tev_overflow_f32({})", value);
+       };
+       std::string_view outReg = regName[stage.alphaOp.outReg];
+-      std::string op = tev_alpha_op(
+-          stage.alphaOp.op, tev_bias(stage.alphaOp.bias), tev_scale(stage.alphaOp.scale), stage.alphaOp.clamp,
+-          alphaCompareColor ? fmt::format("tev_cmp_a{}", idx) : alpha_arg(stage.alphaPass.a),
+-          alphaCompareColor ? fmt::format("tev_cmp_b{}", idx) : alpha_arg(stage.alphaPass.b),
+-          alpha_arg(stage.alphaPass.c), alpha_arg_reg(stage.alphaPass.d, idx, config, stage));
++      const auto& ap = stage.alphaPass;
++      const bool elide =
++          stage.alphaOp.clamp && !alphaCompareColor &&
++          rpi4_tev_unit_result(stage.alphaOp.op, stage.alphaOp.bias, stage.alphaOp.scale, ap.a == GX_CA_ZERO,
++                               ap.b == GX_CA_ZERO, ap.d == GX_CA_ZERO, alpha_unit(ap.b, true),
++                               alpha_unit(ap.c, true), alpha_unit(ap.d, false));
++      std::string op =
++          elide ? tev_op(stage.alphaOp.op, tev_bias(stage.alphaOp.bias), tev_scale(stage.alphaOp.scale),
++                         alpha_arg(ap.a), alpha_arg(ap.b), alpha_arg(ap.c),
++                         alpha_arg_reg(ap.d, idx, config, stage), "0.0"sv)
++                : tev_alpha_op(stage.alphaOp.op, tev_bias(stage.alphaOp.bias), tev_scale(stage.alphaOp.scale),
++                               stage.alphaOp.clamp,
++                               alphaCompareColor ? fmt::format("tev_cmp_a{}", idx) : alpha_arg(ap.a),
++                               alphaCompareColor ? fmt::format("tev_cmp_b{}", idx) : alpha_arg(ap.b),
++                               alpha_arg(ap.c), alpha_arg_reg(ap.d, idx, config, stage));
+       fragmentFn += fmt::format("\n    {0}.a = {1};", outReg, op);
+       alphaNormalized[stage.alphaOp.outReg] = stage.alphaOp.clamp;
++      alphaUnit[stage.alphaOp.outReg] = stage.alphaOp.clamp;
+       alphaWritten[stage.alphaOp.outReg] = true;
+     }
+   }
+@@ -1607,8 +1730,8 @@
+     fragmentFn += "\n    prev.a = tev_overflow_f32(prev.a);";
+   }
+   if (config.alphaCompare) {
+-    const auto comp0 = alpha_compare(config.alphaCompare.comp0, config.alphaCompare.ref0);
+-    const auto comp1 = alpha_compare(config.alphaCompare.comp1, config.alphaCompare.ref1);
++    const auto comp0 = rpi4_alpha_compare(config.alphaCompare.comp0, config.alphaCompare.ref0);
++    const auto comp1 = rpi4_alpha_compare(config.alphaCompare.comp1, config.alphaCompare.ref1);
+     AlphaCompareExpr pass;
+     switch (config.alphaCompare.op) {
+       DEFAULT_FATAL("invalid alpha compare op {}", underlying(config.alphaCompare.op));
+@@ -1629,9 +1752,10 @@
+     if (discard.constant == 1) {
+       fragmentFn += "\n    // Alpha compare\n    discard;";
+     } else if (discard.constant != 0) {
+-      fragmentFn +=
+-          "\n    // Alpha compare"
+-          "\n    let alphaCompare = u32(round(clamp(prev.a, 0.0, 1.0) * 255.0));";
++      fragmentFn += rpi4_tev_clamp_elide() ? "\n    // Alpha compare"
++                                             "\n    let alphaCompare = clamp(prev.a, 0.0, 1.0) * 255.0;"
++                                           : "\n    // Alpha compare"
++                                             "\n    let alphaCompare = u32(round(clamp(prev.a, 0.0, 1.0) * 255.0));";
+       fragmentFn += fmt::format("\n    if ({}) {{ discard; }}", discard.expr);
+     }
+   }

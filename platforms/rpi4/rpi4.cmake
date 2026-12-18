@@ -85,9 +85,11 @@ cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL _rpi4_attach_bench)
 # swapchain image and the present blit is skipped. Opt-out: ACNATIVE_NO_DIRECT_PRESENT=1.
 # aurora-tevreg-prewrap.patch: TEV registers still holding their uniform value are passed already wrapped to
 # 8 bits (tev_overflow), computed once on the CPU instead of in every fragment. Opt-out: ACNATIVE_NO_TEVREG_PREWRAP=1.
+# aurora-tev-clamp-elide.patch: TEV stage clamps whose result is provably in [0, 1] are left out, and the alpha
+# compare skips the round to integer (same pass/fail). Exact. Opt-out: ACNATIVE_NO_TEV_CLAMP_ELIDE=1.
 set(_rpi4_aurora_patches "${_rpi4_dir}/aurora-present.patch" "${_rpi4_dir}/aurora-kms.patch"
     "${_rpi4_dir}/aurora-depth-discard.patch" "${_rpi4_dir}/aurora-direct-present.patch"
-    "${_rpi4_dir}/aurora-tevreg-prewrap.patch")
+    "${_rpi4_dir}/aurora-tevreg-prewrap.patch" "${_rpi4_dir}/aurora-tev-clamp-elide.patch")
 set(_rpi4_aurora_files "aurora_core:lib/imgui.cpp" "aurora_gx:lib/gfx/recording.cpp"
     "aurora_core:lib/window.cpp" "aurora_core:lib/dawn/BackendBinding.cpp"
     "aurora_gx:lib/gfx/encoding.cpp" "aurora_gx:lib/gfx/present_target.cpp" "aurora_core:lib/rmlui.cpp"
