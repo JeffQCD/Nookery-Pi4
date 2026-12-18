@@ -90,14 +90,17 @@ cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL _rpi4_attach_bench)
 # aurora-tev-tex-unit.patch: texture samples (all unorm, or raw depth) count as [0, 1] for that elision
 # (opt-out: ACNATIVE_NO_TEX_UNIT=1), and the alpha compare tests the raw alpha against a float threshold found on
 # the CPU, without the clamp and the * 255 (same pass/fail; opt-out: ACNATIVE_NO_ACMP_THRESHOLD=1).
+# aurora-fog-draw.patch: draws whose whole geometry is provably nearer than the linear fog start (checked on the CPU
+# against the vertices) use a pipeline variant without the fog math. Opt-out: ACNATIVE_NO_FOG_DRAW=1.
 set(_rpi4_aurora_patches "${_rpi4_dir}/aurora-present.patch" "${_rpi4_dir}/aurora-kms.patch"
     "${_rpi4_dir}/aurora-depth-discard.patch" "${_rpi4_dir}/aurora-direct-present.patch"
     "${_rpi4_dir}/aurora-tevreg-prewrap.patch" "${_rpi4_dir}/aurora-tev-clamp-elide.patch"
-    "${_rpi4_dir}/aurora-tev-tex-unit.patch")
+    "${_rpi4_dir}/aurora-tev-tex-unit.patch" "${_rpi4_dir}/aurora-fog-draw.patch")
 set(_rpi4_aurora_files "aurora_core:lib/imgui.cpp" "aurora_gx:lib/gfx/recording.cpp"
     "aurora_core:lib/window.cpp" "aurora_core:lib/dawn/BackendBinding.cpp"
     "aurora_gx:lib/gfx/encoding.cpp" "aurora_gx:lib/gfx/present_target.cpp" "aurora_core:lib/rmlui.cpp"
-    "aurora_gx:lib/gx/shader.cpp" "aurora_gx:lib/gx/shader_info.cpp")
+    "aurora_gx:lib/gx/shader.cpp" "aurora_gx:lib/gx/shader_info.cpp"
+    "aurora_gx:lib/gx/command_processor.cpp")
 function(_rpi4_patch_aurora)
   set(_aurora "${CMAKE_SOURCE_DIR}/extern/aurora")
   set(_out "${CMAKE_BINARY_DIR}/rpi4_aurora")

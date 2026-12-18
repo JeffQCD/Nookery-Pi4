@@ -1,0 +1,212 @@
+--- a/lib/gx/command_processor.cpp
++++ b/lib/gx/command_processor.cpp
+@@ -14,8 +14,11 @@
+ #include <tracy/Tracy.hpp>
+ 
+ #include <algorithm>
++#include <bit>
+ #include <cmath>
+ #include <cstdint>
++#include <cstdlib>
++#include <cstring>
+ #include <span>
+ #include <vector>
+ 
+@@ -131,6 +134,10 @@
+   PipelineConfig config{};
+   ShaderInfo shaderInfo{};
+   gfx::PipelineRef pipelineRef{};
++  // rpi4 (aurora-fog-draw.patch): variant of pipelineRef without the fog math, requested on first use.
++  gfx::PipelineRef noFogRef{};
++  bool noFogRequested = false;
++  bool noFogReady = false;
+   GXBindGroups bindGroups{};
+   uint64_t bindGeneration = 0;
+   GXVtxFmt fmt = GX_MAX_VTXFMT;
+@@ -379,8 +386,98 @@
+   return vtxSize;
+ }
+ 
++// rpi4 (aurora-fog-draw.patch): most of the scene is nearer than the fog start, where linear fog is exactly 0, yet
++// every fragment pays for the fog math. Draws whose whole geometry is provably in that range use a pipeline
++// variant without it. Opt-out: ACNATIVE_NO_FOG_DRAW=1.
++static bool rpi4_fog_draw() noexcept {
++  static const bool enabled = UseReversedZ && std::getenv("ACNATIVE_NO_FOG_DRAW") == nullptr;
++  return enabled;
++}
++
++// True when every fragment of these vertices' triangles gets fogF == 0 in the shader.
++static bool rpi4_fog_is_zero(GXPrimitive prim, GXVtxFmt fmt, const u8* verts, u32 vtxCount, u32 vtxSize) noexcept {
++  const auto& state = g_gxState;
++  const auto& fog = state.fog;
++  if (fog.type != GX_FOG_PERSP_LIN || !rpi4_fog_draw() || fog.rangeEnabled || !(fog.a > 0.f) || !(fog.c > 0.f) ||
++      !std::isfinite(fog.b) || prim == GX_LINES || prim == GX_LINESTRIP || prim == GX_POINTS || vtxCount == 0) {
++    return false;
++  }
++  // Position must be the first attribute, direct big-endian f32 xyz (all that emu64 sends), with one matrix.
++  const auto& posFmt = state.vtxFmts[fmt].attrs[GX_VA_POS];
++  if (state.vtxDesc[GX_VA_POS] != GX_DIRECT || posFmt.type != GX_F32 || posFmt.cnt != GX_POS_XYZ ||
++      state.currentPnMtx >= MaxPnMtx) {
++    return false;
++  }
++  for (int i = GX_VA_PNMTXIDX; i < GX_VA_POS; ++i) {
++    if (state.vtxDesc[i] != GX_NONE) {
++      return false;
++    }
++  }
++  // Depth bias moves the fragment depth away from the vertices'.
++  if (state.frontOffset != 0.f || state.frontScale != 0.f || state.backOffset != 0.f || state.backScale != 0.f) {
++    return false;
++  }
++
++  // Shader: fogBase = a / (b - (1 - z)), fogF = clamp(fogBase - c, 0, 1), z = window depth (reversed: 1 = near).
++  // With d = b - 1 + z > 0, fogBase falls as z grows, so fogF == 0 once d >= a / c. The 1e-3 margin on z is far
++  // above the rounding of the vertex transform, the depth interpolation and the fragment's own math.
++  const double d = static_cast<double>(fog.a) / (static_cast<double>(fog.c) * (1.0 - 1e-4));
++  const double minDepth = 1.0 - static_cast<double>(state.renderViewport.zfar);
++  const double maxDepth = 1.0 - static_cast<double>(state.renderViewport.znear);
++  if (!(maxDepth > minDepth)) {
++    return false;
++  }
++  const double t = (d - static_cast<double>(fog.b) + 1.0 + 1e-3 - minDepth) / (maxDepth - minDepth);
++  if (!(t < 1.0)) {
++    return false;
++  }
++
++  // ndc z >= t  <=>  clip.z - t * clip.w >= 0 (w > 0). That is linear in the position: if it holds at every vertex
++  // it holds on the whole triangle, including whatever is left of it after clipping.
++  const auto& z = state.proj.m2; // negated for reversed Z, as in fill_uniform
++  const auto& w = state.proj.m3;
++  double e[4];
++  for (int i = 0; i < 4; ++i) {
++    e[i] = -static_cast<double>(z[i]) - t * static_cast<double>(w[i]);
++  }
++  const auto& mtx = state.pnMtx[state.currentPnMtx].pos;
++  double p[4];
++  for (int i = 0; i < 4; ++i) {
++    p[i] = e[0] * mtx.m0[i] + e[1] * mtx.m1[i] + e[2] * mtx.m2[i] + (i == 3 ? e[3] : 0.0);
++  }
++  for (u32 v = 0; v < vtxCount; ++v, verts += vtxSize) {
++    u32 raw[3];
++    std::memcpy(raw, verts, sizeof(raw));
++    const double x = std::bit_cast<f32>(__builtin_bswap32(raw[0]));
++    const double y = std::bit_cast<f32>(__builtin_bswap32(raw[1]));
++    const double zz = std::bit_cast<f32>(__builtin_bswap32(raw[2]));
++    if (!(p[0] * x + p[1] * y + p[2] * zz + p[3] >= 0.0)) { // also rejects NaN
++      return false;
++    }
++  }
++  return true;
++}
++
++// The no-fog variant of the cached pipeline, or the normal one while the variant is still compiling.
++static gfx::PipelineRef rpi4_no_fog_pipeline(DrawCache& cache) noexcept {
++  if (!cache.noFogRequested) {
++    // The on-disk pipeline cache is shared with builds that do not know the bit (they abort on the fog type): a
++    // version of its own makes every loader skip these rows. The variant is then compiled on first use.
++    auto config = cache.config;
++    config.shaderConfig.fogType |= 0x40;
++    config.version += 1000;
++    cache.noFogRef = gfx::pipeline_ref(config);
++    cache.noFogRequested = true;
++  }
++  if (!cache.noFogReady) {
++    gfx::CompiledPipeline compiled;
++    cache.noFogReady = gfx::get_pipeline(cache.noFogRef, compiled);
++  }
++  return cache.noFogReady ? cache.noFogRef : cache.pipelineRef;
++}
++
+ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Range vertRange, gfx::Range idxRange,
+-                         u32 numIndices) noexcept {
++                         u32 numIndices, bool fogIsZero) noexcept {
+   auto& state = g_gxState;
+   auto& cache = sDrawCache;
+ 
+@@ -410,6 +507,8 @@
+     validate_shader_config(cache.config.shaderConfig, cache.shaderInfo, g_gxState.numTexGens);
+ #endif
+     cache.pipelineRef = gfx::pipeline_ref(cache.config);
++    cache.noFogRequested = false;
++    cache.noFogReady = false;
+     cache.targetLayoutKey = targetLayoutKey;
+     cache.fmt = fmt;
+     cache.lineMode = lineMode;
+@@ -462,7 +561,7 @@
+   }
+   cache.lastDrawFmt = fmt;
+   gfx::push_draw_command(DrawData{
+-      .pipeline = cache.pipelineRef,
++      .pipeline = fogIsZero ? rpi4_no_fog_pipeline(cache) : cache.pipelineRef,
+       .bindGroups = cache.bindGroups,
+       .vertRange = vertRange,
+       .idxRange = idxRange,
+@@ -475,7 +574,8 @@
+   });
+ }
+ 
+-static void handle_draw_unmerged(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Range vertRange) noexcept {
++static void handle_draw_unmerged(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Range vertRange,
++                                 bool fogIsZero) noexcept {
+   ZoneScoped;
+   u32 numIndices = 0;
+   gfx::Range idxRange;
+@@ -488,7 +588,7 @@
+     idxBuf.clear();
+   }
+ 
+-  push_gx_draw(prim, fmt, vtxCount, vertRange, idxRange, numIndices);
++  push_gx_draw(prim, fmt, vtxCount, vertRange, idxRange, numIndices, fogIsZero);
+ }
+ 
+ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& reader) noexcept {
+@@ -506,10 +606,14 @@
+   const bool cleanState = g_gxState.dirty == 0 && fmt == sDrawCache.lastDrawFmt && sDrawCache.lineMode == 0 &&
+                           prim != GX_LINES && prim != GX_LINESTRIP && prim != GX_POINTS;
+   auto* lastDraw = cleanState ? gfx::get_last_draw_command<DrawData>() : nullptr;
+-  const bool canMerge = lastDraw != nullptr && lastDraw->instanceCount == 1;
++  const auto vertexData = reader.take(totalVtxBytes);
++  const bool fogIsZero = rpi4_fog_is_zero(prim, fmt, vertexData.data(), vtxCount, vtxSize);
++  // rpi4 (aurora-fog-draw.patch): only merge into a draw of the same fog variant.
++  const bool canMerge =
++      lastDraw != nullptr && lastDraw->instanceCount == 1 &&
++      lastDraw->pipeline == (fogIsZero ? rpi4_no_fog_pipeline(sDrawCache) : sDrawCache.pipelineRef);
+ 
+   // Push raw vertex data to buffer. Merged draws must remain contiguous with the previous range.
+-  const auto vertexData = reader.take(totalVtxBytes);
+   gfx::Range vertRange = gfx::push_verts(vertexData.data(), vertexData.size(), canMerge ? 0 : 4);
+ 
+   // Try to merge with previous draw call
+@@ -547,7 +651,7 @@
+     return;
+   }
+ 
+-  handle_draw_unmerged(prim, fmt, vtxCount, vertRange);
++  handle_draw_unmerged(prim, fmt, vtxCount, vertRange, fogIsZero);
+ }
+ 
+ static void handle_draw(u8 cmd, ByteReader& reader) noexcept {
+@@ -774,7 +878,8 @@
+     const auto vertexData = reader.take(totalVtxBytes);
+     const gfx::Range vertRange = gfx::push_verts(vertexData.data(), vertexData.size(), 4);
+     if (indexCount != 0) {
+-      push_gx_draw(prim, fmt, vtxCount, vertRange, idxRange, indexCount);
++      push_gx_draw(prim, fmt, vtxCount, vertRange, idxRange, indexCount,
++                   rpi4_fog_is_zero(prim, fmt, vertexData.data(), vtxCount, vtxSize));
+     }
+   } else if (subCmd == GX_AURORA_DEBUG_GROUP_PUSH) {
+     auto label = reader.read_string();
+--- a/lib/gx/shader.cpp
++++ b/lib/gx/shader.cpp
+@@ -1716,7 +1716,10 @@
+         "    range_k: array<vec4f, 3>,\n"
+         "}";
+     uniBufAttrs += "\n    fog: Fog,";
+-
++  }
++  // rpi4 (aurora-fog-draw.patch): fogType bit 0x40 = this draw is provably nearer than the fog start
++  // (command_processor.cpp). Same uniform layout, no fog math: mix(prev, fog, 0) == prev.
++  if (info.usesFog && (config.fogType & 0x40) == 0) {
+     const std::string_view fogDepth = UseReversedZ ? "(1.0 - in.pos.z)" : "in.pos.z";
+     if ((config.fogType & 0x08) != 0) {
+       fragmentFn += fmt::format("\n    // Orthographic fog\n    var fogBase = ubuf.fog.a * {};", fogDepth);
