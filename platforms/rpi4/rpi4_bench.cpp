@@ -10,6 +10,9 @@
 //   ACNATIVE_BENCH_FPS=<n>         target FPS for stutter thresholds (default 60: the game steps once per host frame)
 //   ACNATIVE_BENCH_INPUT=<file>    scripted pad 0 input; lines "<from> <to> <buttons hex> <stickX> <stickY>",
 //                                  counted in PADRead calls; outside ranges pad 0 is neutral (physical pad ignored)
+//   ACNATIVE_BENCH_RECORD=<file>   record the physical pad 0 (buttons + main stick) in the ACNATIVE_BENCH_INPUT format,
+//                                  so a scene played by hand can be replayed as a fixed benchmark scene; with
+//                                  ACNATIVE_BENCH_INPUT too, the script runs first and the hand-played part follows it
 //
 // What is measured, per frame (host clock, CLOCK_MONOTONIC):
 //   frame  = begin(n) -> begin(n+1)                          total frametime
@@ -101,7 +104,14 @@ struct Bench {
     // input script
     std::vector<InputRange> input;
     bool input_on = false;
+    uint32_t input_end = 0;  // last scripted PADRead (+1); past it the pad is neutral, or physical when recording
     uint32_t pad_reads = 0;
+
+    // input recording (ACNATIVE_BENCH_RECORD): run-length ranges of pad 0, written as each range ends
+    FILE* rec = nullptr;
+    uint32_t rec_from = 0;
+    uint16_t rec_btn = 0;
+    int8_t rec_sx = 0, rec_sy = 0;
 
     // frame-locked screenshots (ACNATIVE_BENCH_SHOT_FRAMES="N1 N2...", PADRead counts; with ACNATIVE_BENCH_SHOT_CMD)
     std::vector<uint32_t> shot_frames;
@@ -413,15 +423,22 @@ void load_input(const char* path) {
         unsigned from, to, btn;
         int sx, sy;
         if (sscanf(line, "%u %u %x %d %d", &from, &to, &btn, &sx, &sy) == 5)
-            B.input.push_back({from, to, (uint16_t)btn, (int8_t)sx, (int8_t)sy});
+            B.input.push_back({from, to, (uint16_t)btn, (int8_t)sx, (int8_t)sy}), B.input_end = std::max(B.input_end, (uint32_t)to);
     }
     fclose(f);
     B.input_on = true;
     fprintf(stderr, "[bench] input script: %zu ranges\n", B.input.size());
 }
 
+void record_flush(uint32_t to) {
+    if (B.rec_btn || B.rec_sx || B.rec_sy)
+        fprintf(B.rec, "%u %u %04x %d %d\n", B.rec_from, to, B.rec_btn, B.rec_sx, B.rec_sy);
+    fflush(B.rec);
+}
+
 void finish() {
     if (!B.on) return;
+    if (B.rec) record_flush(B.pad_reads), fclose(B.rec), B.rec = nullptr;
     B.stop = true;
     if (B.sampler.joinable()) B.sampler.join();
     write_results();
@@ -439,6 +456,11 @@ struct Init {
         B.fps = env_d("ACNATIVE_BENCH_FPS", 60);
         B.frames.resize(200000);
         if (const char* in = getenv("ACNATIVE_BENCH_INPUT"); in && *in) load_input(in);
+        if (const char* rf = getenv("ACNATIVE_BENCH_RECORD"); rf && *rf) {
+            B.rec = fopen(rf, "w");
+            if (B.rec) fprintf(B.rec, "# recorded pad 0 (PADRead counts): <from> <to> <buttons hex> <stickX> <stickY>\n");
+            else fprintf(stderr, "[bench] cannot write input record %s\n", rf);
+        }
         if (const char* sf = getenv("ACNATIVE_BENCH_SHOT_FRAMES"); sf && *sf) {
             for (char* e = nullptr;; sf = e) {
                 const unsigned long v = strtoul(sf, &e, 10);
@@ -550,21 +572,32 @@ SDL_AudioStream* __wrap_SDL_OpenAudioDeviceStream(SDL_AudioDeviceID devid, const
 
 uint32_t __wrap_PADRead(BenchPADStatus* status) {
     const uint32_t r = __real_PADRead(status);
-    if (!B.input_on || !status) return r;
+    if ((!B.input_on && !B.rec) || !status) return r;
     const uint32_t f = B.pad_reads++;
     BenchPADStatus& p = status[0];
-    p.button = 0;
-    p.stickX = p.stickY = p.substickX = p.substickY = 0;
-    p.triggerLeft = p.triggerRight = p.analogA = p.analogB = 0;
-    p.extButton = 0;
-    p.err = 0;
-    for (const InputRange& in : B.input) {
-        if (f >= in.from && f < in.to) {
-            p.button = in.buttons;
-            p.stickX = in.sx;
-            p.stickY = in.sy;
-            break;
+    // With both INPUT and RECORD, the script drives the pad up to its last range, then the physical pad takes over:
+    // a scene played by hand then starts from the exact state a replay of the same script reaches.
+    if (B.input_on && (f < B.input_end || !B.rec)) {
+        p.button = 0;
+        p.stickX = p.stickY = p.substickX = p.substickY = 0;
+        p.triggerLeft = p.triggerRight = p.analogA = p.analogB = 0;
+        p.extButton = 0;
+        p.err = 0;
+        for (const InputRange& in : B.input) {
+            if (f >= in.from && f < in.to) {
+                p.button = in.buttons;
+                p.stickX = in.sx;
+                p.stickY = in.sy;
+                break;
+            }
         }
+    }
+    if (B.rec && (p.button != B.rec_btn || p.stickX != B.rec_sx || p.stickY != B.rec_sy)) {
+        record_flush(f);
+        B.rec_from = f;
+        B.rec_btn = p.button;
+        B.rec_sx = p.stickX;
+        B.rec_sy = p.stickY;
     }
     return r;
 }
