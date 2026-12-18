@@ -1,0 +1,145 @@
+diff --git a/lib/gx/shader.cpp b/lib/gx/shader.cpp
+--- a/lib/gx/shader.cpp
++++ b/lib/gx/shader.cpp
+@@ -10,6 +10,7 @@
+ #include <dolphin/gx/GXEnum.h>
+ 
+ #include <absl/container/flat_hash_set.h>
++#include <bit>
+ #include <cstdlib>
+ #include <mutex>
+ #include <string_view>
+@@ -547,18 +548,61 @@
+ // round-to-nearest: mix(0, b, c) + 0 (the product b * c of two values in [0, 1] cannot round out of [0, 1]) and
+ // mix(0, 0, c) + d (just d). Inputs count as [0, 1] only when that is certain: constants, konst colors (u8 / 255),
+ // pre-wrapped TEV registers (k / 255 wrapped to 8 bits stays in [0, 1] for every 11-bit k, checked exhaustively)
+-// and registers this shader wrote with a clamped stage. Texture samples (float formats exist) and rasterized
+-// colors (interpolation may overshoot by an ulp) never count. Opt-out: ACNATIVE_NO_TEV_CLAMP_ELIDE=1.
++// and registers this shader wrote with a clamped stage (texture samples: see rpi4_tex_unit). Rasterized colors
++// (interpolation may overshoot by an ulp) never count. Opt-out: ACNATIVE_NO_TEV_CLAMP_ELIDE=1.
+ bool rpi4_tev_clamp_elide() noexcept {
+   static const bool enabled = std::getenv("ACNATIVE_NO_TEV_CLAMP_ELIDE") == nullptr;
+   return enabled;
+ }
+ 
++// rpi4 (aurora-tev-tex-unit.patch): texture samples count as [0, 1] for the clamp elision above. Every texture a
++// TEV stage can sample is unorm (RGBA8/R8/RG8/RGB10A2, BC/ETC2/ASTC LDR, sRGB variants) or the R32Float depth
++// snapshot (raw depth, [0, 1] by the depth attachment range, unfilterable): filtered unorm texels stay in [0, 1].
++// Opt-out: ACNATIVE_NO_TEX_UNIT=1.
++bool rpi4_tex_unit() noexcept {
++  static const bool enabled = rpi4_tev_clamp_elide() && std::getenv("ACNATIVE_NO_TEX_UNIT") == nullptr;
++  return enabled;
++}
++
+ // Alpha compare on x = clamp(alpha) * 255 (in [0, 255]) instead of u32(round(x)). WGSL round() rounds half to even,
+ // so round(x) >= k <=> x >= k - 0.5 for even k and x > k - 0.5 for odd k: the same pass/fail for every x, without
+ // the round and the float-to-uint conversion.
+-std::string rpi4_alpha_ge(u32 k) {
+-  return fmt::format("(alphaCompare {} {:.1f})", k % 2 == 0 ? ">=" : ">", k - 0.5);
++// rpi4 (aurora-tev-tex-unit.patch): with the threshold, alphaCompare is the raw prev.a (no clamp, no * 255).
++// Opt-out: ACNATIVE_NO_ACMP_THRESHOLD=1.
++bool rpi4_alpha_threshold() noexcept {
++  static const bool enabled = rpi4_tev_clamp_elide() && std::getenv("ACNATIVE_NO_ACMP_THRESHOLD") == nullptr;
++  return enabled;
++}
++
++// x * 255 rounds to nearest (correctly rounded f32 multiply, as on the GPU), which is monotonic in x: the set of
++// x in [0, 1] with x * 255 >= c (or > c) is [t, 1] for one float t, found by bisection over the bit patterns of
++// the non-negative floats (ordered like the values). Since clamp() is monotonic too and t is in (0, 1],
++// clamp(a, 0, 1) * 255 >= c <=> a >= t for every non-NaN a. Returns "true"/"false" when no a in [0, 1] decides it.
++AlphaCompareExpr rpi4_alpha_threshold_ge(float c, bool strict) {
++  const auto pass = [&](u32 bits) {
++    const float y = std::bit_cast<float>(bits) * 255.0f;
++    return strict ? y > c : y >= c;
++  };
++  u32 lo = std::bit_cast<u32>(0.0f);
++  u32 hi = std::bit_cast<u32>(1.0f);
++  if (pass(lo)) {
++    return alpha_compare_const(true);
++  }
++  if (!pass(hi)) {
++    return alpha_compare_const(false);
++  }
++  while (hi - lo > 1) {
++    const u32 mid = lo + (hi - lo) / 2;
++    (pass(mid) ? hi : lo) = mid;
++  }
++  return {fmt::format("(alphaCompare >= bitcast<f32>({}u))", hi), -1};
++}
++
++AlphaCompareExpr rpi4_alpha_ge(u32 k) {
++  if (rpi4_alpha_threshold()) {
++    return rpi4_alpha_threshold_ge(static_cast<float>(k) - 0.5f, k % 2 != 0);
++  }
++  return {fmt::format("(alphaCompare {} {:.1f})", k % 2 == 0 ? ">=" : ">", k - 0.5), -1};
+ }
+ 
+ AlphaCompareExpr rpi4_alpha_compare(GXCompare comp, u8 ref) {
+@@ -569,17 +613,17 @@
+   const u32 k = ref;
+   switch (comp) {
+   case GX_LESS:
+-    return {fmt::format("(!{})", rpi4_alpha_ge(k)), -1};
++    return alpha_compare_not(rpi4_alpha_ge(k));
+   case GX_LEQUAL:
+-    return {fmt::format("(!{})", rpi4_alpha_ge(k + 1)), -1};
++    return alpha_compare_not(rpi4_alpha_ge(k + 1));
+   case GX_EQUAL:
+-    return {fmt::format("({} && !{})", rpi4_alpha_ge(k), rpi4_alpha_ge(k + 1)), -1};
++    return alpha_compare_and(rpi4_alpha_ge(k), alpha_compare_not(rpi4_alpha_ge(k + 1)));
+   case GX_NEQUAL:
+-    return {fmt::format("(!{} || {})", rpi4_alpha_ge(k), rpi4_alpha_ge(k + 1)), -1};
++    return alpha_compare_or(alpha_compare_not(rpi4_alpha_ge(k)), rpi4_alpha_ge(k + 1));
+   case GX_GEQUAL:
+-    return {rpi4_alpha_ge(k), -1};
++    return rpi4_alpha_ge(k);
+   case GX_GREATER:
+-    return {rpi4_alpha_ge(k + 1), -1};
++    return rpi4_alpha_ge(k + 1);
+   default:
+     return plain;
+   }
+@@ -1136,6 +1180,9 @@
+       case GX_CC_KONST:
+       case GX_CC_ZERO:
+         return true;
++      case GX_CC_TEXC:
++      case GX_CC_TEXA:
++        return rpi4_tex_unit();
+       case GX_CC_CPREV:
+       case GX_CC_APREV:
+       case GX_CC_C0:
+@@ -1160,6 +1207,8 @@
+       case GX_CA_KONST:
+       case GX_CA_ZERO:
+         return true;
++      case GX_CA_TEXA:
++        return rpi4_tex_unit();
+       case GX_CA_APREV:
+       case GX_CA_A0:
+       case GX_CA_A1:
+@@ -1752,11 +1801,22 @@
+     if (discard.constant == 1) {
+       fragmentFn += "\n    // Alpha compare\n    discard;";
+     } else if (discard.constant != 0) {
+-      fragmentFn += rpi4_tev_clamp_elide() ? "\n    // Alpha compare"
++      fragmentFn += rpi4_alpha_threshold() ? "\n    // Alpha compare\n    let alphaCompare = prev.a;"
++                    : rpi4_tev_clamp_elide() ? "\n    // Alpha compare"
+                                              "\n    let alphaCompare = clamp(prev.a, 0.0, 1.0) * 255.0;"
+                                            : "\n    // Alpha compare"
+                                              "\n    let alphaCompare = u32(round(clamp(prev.a, 0.0, 1.0) * 255.0));";
+-      fragmentFn += fmt::format("\n    if ({}) {{ discard; }}", discard.expr);
++      std::string expr = discard.expr;
++      if (rpi4_alpha_threshold()) {
++        // Negations written as the opposite compare: !(a >= t) <=> a < t for non-NaN a (TEV alpha is never NaN),
++        // which the compiler cannot assume once prev.a is not clamped and would keep as compare + not.
++        for (const auto& [from, to] : {std::pair{"!!("sv, "("sv}, std::pair{"!(alphaCompare >= "sv, "(alphaCompare < "sv}}) {
++          for (size_t pos; (pos = expr.find(from)) != std::string::npos;) {
++            expr.replace(pos, from.size(), to);
++          }
++        }
++      }
++      fragmentFn += fmt::format("\n    if ({}) {{ discard; }}", expr);
+     }
+   }
+   if constexpr (EnableNormalVisualization) {
